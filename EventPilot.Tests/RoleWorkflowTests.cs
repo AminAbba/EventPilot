@@ -19,7 +19,7 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
-public sealed partial class RegistrationCapacityTests
+public sealed partial class SqlIntegrationTests
 {
     [Theory]
     [InlineData("/api/auth/register")]
@@ -167,9 +167,11 @@ public sealed partial class RegistrationCapacityTests
             await db.GetService<IMigrator>().MigrateAsync("20260920144743_HardenMvpIntegrity");
             var existingRole = new IdentityRole<int> { Name = "ExistingRole", NormalizedName = "EXISTINGROLE" };
             db.Roles.Add(existingRole);
-            var owner = new ApplicationUser { UserName = "owner", NormalizedUserName = "OWNER", FirstName = "Owner", LastName = "One", SecurityStamp = "before" };
-            var attendee = new ApplicationUser { UserName = "attendee", NormalizedUserName = "ATTENDEE", FirstName = "User", LastName = "Two", SecurityStamp = "before" };
-            db.Users.AddRange(owner, attendee); await db.SaveChangesAsync();
+            await db.SaveChangesAsync();
+            // Legacy users are inserted with SQL that matches the old schema: the current ApplicationUser
+            // model has soft-deletion columns that do not exist until a later migration.
+            var owner = new ApplicationUser { Id = await InsertLegacyUserAsync(db, "owner", "Owner", "One") };
+            var attendee = new ApplicationUser { Id = await InsertLegacyUserAsync(db, "attendee", "User", "Two") };
             db.UserRoles.Add(new IdentityUserRole<int> { UserId = attendee.Id, RoleId = existingRole.Id });
             db.Events.Add(new Event { Id = Guid.NewGuid(), OrganizerUserId = owner.Id, Title = "Old", Description = "Old", Location = "Paris",
                 StartAt = DateTime.UtcNow.AddDays(-2), EndAt = DateTime.UtcNow.AddDays(-1), Capacity = 1, IsDeleted = true });
@@ -192,5 +194,17 @@ public sealed partial class RegistrationCapacityTests
             Assert.Equal(databaseName + "_roles", db.Database.GetDbConnection().Database);
             await db.Database.EnsureDeletedAsync();
         }
+    }
+
+    private static async Task<int> InsertLegacyUserAsync(EventPilotDbContext db, string userName, string firstName, string lastName)
+    {
+        var normalized = userName.ToUpperInvariant();
+        var ids = await db.Database.SqlQuery<int>($"""
+            INSERT INTO AspNetUsers (UserName, NormalizedUserName, FirstName, LastName, SecurityStamp,
+                EmailConfirmed, PhoneNumberConfirmed, TwoFactorEnabled, LockoutEnabled, AccessFailedCount)
+            OUTPUT INSERTED.Id
+            VALUES ({userName}, {normalized}, {firstName}, {lastName}, {"before"}, 0, 0, 0, 0, 0)
+            """).ToListAsync();
+        return ids.Single();
     }
 }

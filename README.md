@@ -6,7 +6,8 @@ Clean Architecture, MediatR, EF Core/SQL Server, Identity JWT, and xUnit.
 The MVP focuses on API correctness and Swagger workflows. It includes optimistic
 capacity concurrency, ownership checks, registration history, structured Serilog
 logs, OpenTelemetry traces/metrics, health checks, and optional Redis event caching.
-Payments and Razor UI improvements are outside the current scope.
+EventPilot.Web is a pure JSON API. The user interface is a separate React + TypeScript
+frontend that calls the API cross-origin. Payments are outside the current scope.
 
 ## Documentation
 
@@ -22,7 +23,6 @@ Install the .NET 10 SDK and SQL Server. From the repository root:
 dotnet restore EventPilot.slnx
 $eventPilotKey = [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 dotnet user-secrets set "Jwt:Key" "$eventPilotKey" --project EventPilot.Web
-dotnet user-secrets set "App:BaseUrl" "https://localhost:7287/" --project EventPilot.Web
 dotnet user-secrets set "ConnectionStrings:DefaultConnection" "Server=.;Database=EventPilotDb;Integrated Security=true;TrustServerCertificate=true" --project EventPilot.Web
 dotnet tool install dotnet-ef --tool-path .tools --version 10.0.2
 .\.tools\dotnet-ef database update --project EventPilot.Infrastructure --startup-project EventPilot.Web
@@ -44,11 +44,26 @@ to repository history must remain rotated; removing a value from appsettings doe
 not remove its history. Live SMTP verification is deferred. The API can run without
 Redis or an OTLP collector; enable them as described in the handbook.
 
+## Frontend
+
+The React + TypeScript app lives outside this solution. Two settings connect the API to it:
+
+| Setting | Purpose | Development default |
+|---|---|---|
+| `Frontend:BaseUrl` | Required. Base URL of the React app; password-reset emails link to `<base>/reset-password?email=...&token=...` | `http://localhost:5173/` |
+| `Cors:AllowedOrigins` | Browser origins allowed to call the API, e.g. `["https://app.example.com"]`. Exact origins only: wildcards, paths and credentials are rejected at startup. Empty means no cross-origin access | `["http://localhost:5173"]` (Vite) |
+
+Outside Development, set both explicitly, for example with `Frontend__BaseUrl` and
+`Cors__AllowedOrigins__0`. The API authenticates with Bearer tokens only, so the CORS
+policy does not allow credentials (cookies).
+
 ## Build and test
 
 ```powershell
 dotnet build EventPilot.slnx --no-restore
 dotnet test EventPilot.Tests/EventPilot.Tests.csproj --no-restore
+# Fast feedback without SQL Server: business rules, validators, guards, error mapping.
+dotnet test EventPilot.Tests/EventPilot.Tests.csproj --no-restore --filter Category=Unit
 ```
 
 SQL tests use unique disposable databases. Override the SQL connection with

@@ -4,6 +4,12 @@ EventPilot is a .NET 10 API for event discovery, event management, and seat regi
 The MVP uses Clean Architecture, MediatR, FluentValidation, SQL Server/EF Core,
 ASP.NET Core Identity and JWT, xUnit, Serilog, OpenTelemetry, and optional Redis caching.
 
+The API serves JSON only. The user interface is a separate React + TypeScript app that
+calls the API cross-origin with Bearer tokens. Configure it with `Frontend:BaseUrl`
+(where password-reset emails link, `<base>/reset-password`) and `Cors:AllowedOrigins`
+(exact browser origins allowed to call the API; Development allows the Vite dev server
+at `http://localhost:5173`). See the README's Frontend section for details.
+
 The [complete project handbook](docs/PROJECT-HANDBOOK.md) covers architecture, entities,
 business rules, all API endpoints, configuration, concurrency, caching, monitoring,
 testing, and manual releases.

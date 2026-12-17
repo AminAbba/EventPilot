@@ -18,7 +18,7 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
-public sealed partial class RegistrationCapacityTests
+public sealed partial class SqlIntegrationTests
 {
     private WebApplicationFactory<Program> AccountApi(CapturedMail mail, CapturedLogs? logs = null) =>
         Api().WithWebHostBuilder(builder => builder.ConfigureServices(services =>
@@ -46,10 +46,13 @@ public sealed partial class RegistrationCapacityTests
     private static void Authorize(HttpClient client, string token) => client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
     private static string ResetToken(CapturedMail mail)
     {
+        // Reset links point at the React app's reset-password route, not at the API host.
         var link = mail.Messages.Last().Split('\n').Single(x => x.StartsWith("https://"));
         var uri = new Uri(link);
-        Assert.Equal("localhost", uri.Host);
-        return QueryHelpers.ParseQuery(uri.Query)["token"].ToString();
+        Assert.Equal(TestFrontendBaseUrl + "reset-password", uri.GetLeftPart(UriPartial.Path));
+        var query = QueryHelpers.ParseQuery(uri.Query);
+        Assert.Equal("account@example.com", query["email"].ToString());
+        return query["token"].ToString();
     }
 
     [Fact]
@@ -146,14 +149,17 @@ public sealed partial class RegistrationCapacityTests
     }
 
     [Fact]
-    public async Task Account_lockout_rejects_login_after_repeated_failures()
+    public async Task Account_lockout_rejects_login_and_revokes_live_tokens_after_repeated_failures()
     {
         await using var api = AccountApi(new CapturedMail());
         using var client = Client(api);
         await RegisterAccount(client);
+        Authorize(client, (await LoginAccount(client)).AccessToken!);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/users/me")).StatusCode);
         for (var i = 0; i < 5; i++)
             await AssertError(await client.PostAsJsonAsync("/api/auth/login", new { email = "account@example.com", password = "wrong" }), HttpStatusCode.Unauthorized);
         await AssertError(await client.PostAsJsonAsync("/api/auth/login", new { email = "account@example.com", password = "StrongPassword1!" }), HttpStatusCode.Unauthorized);
+        await AssertError(await client.GetAsync("/api/users/me"), HttpStatusCode.Unauthorized);
     }
 
     private sealed class CapturedMail : IEmailSender

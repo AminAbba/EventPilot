@@ -92,7 +92,8 @@ public sealed class IdentityService(
             return;
         var rawToken = await users.GeneratePasswordResetTokenAsync(user);
         var token = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(rawToken));
-        var resetPage = new Uri(new Uri(resetLinkBase), "ResetPassword");
+        // resetLinkBase is the frontend base URL (with a trailing slash); the React app owns this route.
+        var resetPage = new Uri(new Uri(resetLinkBase), "reset-password");
         var link = QueryHelpers.AddQueryString(resetPage.AbsoluteUri, new Dictionary<string, string?>
         {
             ["email"] = user.Email,

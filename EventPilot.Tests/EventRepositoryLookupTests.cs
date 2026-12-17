@@ -7,7 +7,7 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
-public sealed partial class RegistrationCapacityTests
+public sealed partial class SqlIntegrationTests
 {
     [Fact]
     public async Task Event_lookup_update_persists_changes_for_requested_id()

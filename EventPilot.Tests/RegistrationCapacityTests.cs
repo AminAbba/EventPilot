@@ -21,7 +21,8 @@ using Xunit;
 namespace EventPilot.Tests;
 
 // Each test run uses a separate database.
-public sealed partial class RegistrationCapacityTests : IAsyncLifetime
+[Trait("Category", "Integration")]
+public sealed partial class SqlIntegrationTests : IAsyncLifetime
 {
     private readonly string databaseName = "EventPilot_SeatTests_" + Guid.NewGuid().ToString("N");
     private DbContextOptions<EventPilotDbContext> options = null!;

@@ -14,28 +14,30 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using EventPilot.Domain.Enums;
 using Xunit;
 
 namespace EventPilot.Tests;
 
-public sealed partial class RegistrationCapacityTests
+public sealed partial class SqlIntegrationTests
 {
     private const string TestJwtKey = "OnlyForTests-0123456789-0123456789-0123456789";
+
+    // The React app is hosted separately: these are the test frontend's URL and browser origin.
+    private const string TestFrontendBaseUrl = "https://app.eventpilot.test/";
+    private const string TestFrontendOrigin = "https://app.eventpilot.test";
 
     [Theory]
     [InlineData("/")]
     [InlineData("/Login")]
     [InlineData("/Register")]
-    public async Task Public_pages_render_with_an_anonymous_session(string path)
+    [InlineData("/ResetPassword")]
+    public async Task Former_page_routes_return_the_json_not_found_envelope(string path)
     {
         await using var api = Api();
         using var client = Client(api);
 
-        var response = await client.GetAsync(path);
-
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal("text/html", response.Content.Headers.ContentType?.MediaType);
-        Assert.Contains("EventPilot", await response.Content.ReadAsStringAsync());
+        await AssertError(await client.GetAsync(path), HttpStatusCode.NotFound);
     }
 
     private WebApplicationFactory<Program> Api() => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
@@ -44,7 +46,8 @@ public sealed partial class RegistrationCapacityTests
         builder.UseSetting("Jwt:Key", TestJwtKey);
         builder.UseSetting("Jwt:Issuer", "EventPilot.Tests");
         builder.UseSetting("Jwt:Audience", "EventPilot.Tests");
-        builder.UseSetting("App:BaseUrl", "https://localhost/");
+        builder.UseSetting("Frontend:BaseUrl", TestFrontendBaseUrl);
+        builder.UseSetting("Cors:AllowedOrigins:0", TestFrontendOrigin);
         builder.UseSetting("Logging:FileEnabled", "false");
         builder.ConfigureServices(services =>
         {
@@ -231,5 +234,61 @@ public sealed partial class RegistrationCapacityTests
         dto.EndAt = DateTime.UtcNow.AddDays(-1);
         await AssertError(await owner.PutAsJsonAsync("/api/events", new { eventId = id, updateEventDto = dto }), HttpStatusCode.Conflict);
         await AssertError(await other.PutAsJsonAsync("/api/events", new { eventId = id, updateEventDto = dto }), HttpStatusCode.Forbidden);
+    }
+
+
+    [Fact]
+    public async Task Api_delete_hides_event_and_attendees_and_cannot_be_repeated()
+    {
+        var id = await Event(2);
+        await Register(id, 3);
+        await using var api = Api();
+        using var owner = Client(api, 1);
+        using var anonymous = Client(api);
+        await AssertError(await anonymous.PostAsJsonAsync("/api/events", new { }), HttpStatusCode.Unauthorized);
+        await AssertError(await anonymous.DeleteAsync($"/api/events/{id}"), HttpStatusCode.Unauthorized);
+        await AssertError(await owner.GetAsync($"/api/events/{Guid.NewGuid()}/registrations"), HttpStatusCode.NotFound);
+
+        Assert.Equal(HttpStatusCode.OK, (await owner.DeleteAsync($"/api/events/{id}")).StatusCode);
+
+        await AssertError(await owner.GetAsync($"/api/events/{id}"), HttpStatusCode.NotFound);
+        await AssertError(await owner.GetAsync($"/api/events/{id}/registrations"), HttpStatusCode.NotFound);
+        await AssertError(await owner.DeleteAsync($"/api/events/{id}"), HttpStatusCode.NotFound);
+        Assert.DoesNotContain(id.ToString(), await anonymous.GetStringAsync("/api/events"));
+        Assert.DoesNotContain(id.ToString(), await owner.GetStringAsync("/api/events/mine"));
+        await using var db = new EventPilotDbContext(options);
+        var registration = await db.Registrations.IgnoreQueryFilters().SingleAsync(x => x.EventId == id);
+        Assert.Equal(RegistrationStatus.Cancelled, registration.Status);
+    }
+
+    [Theory]
+    [InlineData("valid", HttpStatusCode.OK)]
+    [InlineData("signing-key", HttpStatusCode.Unauthorized)]
+    [InlineData("issuer", HttpStatusCode.Unauthorized)]
+    [InlineData("audience", HttpStatusCode.Unauthorized)]
+    [InlineData("expired", HttpStatusCode.Unauthorized)]
+    [InlineData("security-stamp", HttpStatusCode.Unauthorized)]
+    [InlineData("extra-role", HttpStatusCode.Unauthorized)]
+    public async Task Api_accepts_only_tokens_matching_key_issuer_audience_lifetime_and_account(string defect, HttpStatusCode expected)
+    {
+        // User 3 is a plain attendee: only the User role and the integration-test stamp are genuine.
+        var jwt = new JwtOptions
+        {
+            Key = defect == "signing-key" ? "AnotherKeyUsedForForgedTokens-0123456789-0123456789" : TestJwtKey,
+            Issuer = defect == "issuer" ? "someone-else" : "EventPilot.Tests",
+            Audience = defect == "audience" ? "someone-else" : "EventPilot.Tests",
+            ExpireMinutes = defect == "expired" ? -5 : 30
+        };
+        string[] roles = defect == "extra-role" ? ["User", "Organizer"] : ["User"];
+        var stamp = defect == "security-stamp" ? "stale-stamp" : "integration-test-stamp";
+        var token = new JwtTokenGenerator(Options.Create(jwt)).GenerateToken(3, "user3@example.com", roles, stamp).Token;
+        await using var api = Api();
+        using var client = Client(api);
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var response = await client.GetAsync("/api/users/me");
+
+        if (expected == HttpStatusCode.OK) Assert.Equal(expected, response.StatusCode);
+        else await AssertError(response, expected);
     }
 }

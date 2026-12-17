@@ -8,7 +8,7 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
-public sealed partial class RegistrationCapacityTests
+public sealed partial class SqlIntegrationTests
 {
     [Fact]
     public async Task Discovery_lists_published_events_across_organizers_and_excludes_hidden_events()

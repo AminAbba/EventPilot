@@ -1,3 +1,4 @@
+using EventPilot.Application.Common.Exceptions;
 using EventPilot.Application.Registrations.Common.Exceptions;
 using EventPilot.Web;
 using FluentValidation;
@@ -12,6 +13,7 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
+[Trait("Category", "Unit")]
 public sealed class ApiExceptionHandlerTests
 {
     [Fact]
@@ -66,31 +68,24 @@ public sealed class ApiExceptionHandlerTests
         Assert.DoesNotContain("private database details", body.RootElement.ToString());
     }
 
-    [Fact]
-    public async Task Reexecuted_api_errors_use_the_original_path()
+    [Theory]
+    [InlineData("/")]
+    [InlineData("/swagger/index.html")]
+    [InlineData("/health/ready")]
+    public async Task Errors_outside_api_routes_also_get_the_safe_json_envelope(string path)
     {
+        // The application is a pure API: no page handler exists to fall back to.
         using var services = new ServiceCollection().AddLogging().AddOptions().BuildServiceProvider();
         var context = ApiContext(services);
-        context.Request.Path = "/Error";
-        context.Features.Set<IExceptionHandlerPathFeature>(new ExceptionHandlerFeature
-        {
-            Path = "/api/events",
-            Error = new InvalidOperationException()
-        });
+        context.Request.Path = path;
 
-        Assert.True(await Handle(context, new NotFoundException("Event not found.")));
-        Assert.Equal(404, context.Response.StatusCode);
-    }
+        Assert.True(await Handle(context, new InvalidOperationException("private database details")));
 
-    [Fact]
-    public async Task Page_errors_are_left_to_the_page_handler()
-    {
-        using var services = new ServiceCollection().AddLogging().AddOptions().BuildServiceProvider();
-        var context = ApiContext(services);
-        context.Request.Path = "/Login";
-
-        Assert.False(await Handle(context, new InvalidOperationException()));
-        Assert.Equal(0, context.Response.Body.Length);
+        Assert.Equal(500, context.Response.StatusCode);
+        using var body = await ReadBody(context);
+        Assert.False(body.RootElement.GetProperty("isSuccess").GetBoolean());
+        Assert.Equal("An unexpected error occurred.", body.RootElement.GetProperty("message").GetString());
+        Assert.DoesNotContain("private database details", body.RootElement.ToString());
     }
 
     private static DefaultHttpContext ApiContext(IServiceProvider services)
@@ -111,18 +106,24 @@ public sealed class ApiExceptionHandlerTests
     }
 
     [Theory]
-    [InlineData(409)]
-    [InlineData(404)]
-    [InlineData(401)]
-    public async Task Registration_failures_have_expected_json_status(int expected)
+    [InlineData("full", 409)]
+    [InlineData("already-registered", 409)]
+    [InlineData("not-found", 404)]
+    [InlineData("missing-key", 404)]
+    [InlineData("forbidden", 403)]
+    [InlineData("unauthorized", 401)]
+    public async Task Domain_failures_have_expected_json_status_and_message(string failure, int expected)
     {
         using var services = new ServiceCollection().AddLogging().AddOptions().BuildServiceProvider();
         var context = new DefaultHttpContext { RequestServices = services };
         context.Request.Path = "/api/events/test/registrations";
         context.Response.Body = new MemoryStream();
-        Exception error = expected switch {
-            409 => new BusinessRuleException("Event is full."),
-            404 => new NotFoundException("Registration not found."),
+        Exception error = failure switch {
+            "full" => new BusinessRuleException("Event is full."),
+            "already-registered" => new AlreadyRegisteredException("You have already registered for this event."),
+            "not-found" => new NotFoundException("Registration not found."),
+            "missing-key" => new KeyNotFoundException("Event not found."),
+            "forbidden" => new ForbiddenException("You may only manage your own events."),
             _ => new UnauthorizedAccessException("Authentication required.")
         };
         Assert.True(await new ApiExceptionHandler(NullLogger<ApiExceptionHandler>.Instance)

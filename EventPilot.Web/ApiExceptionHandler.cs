@@ -11,13 +11,9 @@ namespace EventPilot.Web;
 
 public sealed class ApiExceptionHandler(ILogger<ApiExceptionHandler> logger) : IExceptionHandler
 {
+    // The application is a pure API, so every unhandled error, on any path, gets the safe JSON envelope.
     public async ValueTask<bool> TryHandleAsync(HttpContext context, Exception exception, CancellationToken ct)
     {
-        // The current path may already be /Error.
-        var originalPath = context.Features.Get<IExceptionHandlerPathFeature>()?.Path ?? context.Request.Path.Value;
-        if (!new PathString(originalPath).StartsWithSegments("/api"))
-            return false;
-
         var status = exception switch
         {
             UnauthorizedAccessException => StatusCodes.Status401Unauthorized,

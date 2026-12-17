@@ -11,6 +11,7 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
+[Trait("Category", "Unit")]
 public sealed class AuthControllerTests
 {
     [Fact]

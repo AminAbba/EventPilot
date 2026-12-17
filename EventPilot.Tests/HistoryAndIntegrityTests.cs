@@ -14,7 +14,7 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
-public sealed partial class RegistrationCapacityTests
+public sealed partial class SqlIntegrationTests
 {
     [Fact]
     public async Task History_is_private_paginated_and_preserves_deleted_and_cancelled_events()
@@ -85,5 +85,25 @@ public sealed partial class RegistrationCapacityTests
         Assert.False(db.Database.HasPendingModelChanges());
         var id = await Event();
         Assert.True((await db.Events.SingleAsync(x => x.Id == id)).CreatedAt > DateTime.UtcNow.AddMinutes(-1));
+    }
+
+
+    [Fact]
+    public async Task Registration_requires_an_existing_published_event()
+    {
+        await Assert.ThrowsAsync<NotFoundException>(() => Register(Guid.NewGuid(), 2));
+        var id = await Event();
+        foreach (var status in new[] { EventStatus.Draft, EventStatus.Cancelled })
+        {
+            await using (var db = new EventPilotDbContext(options))
+            {
+                var ev = await db.Events.SingleAsync(x => x.Id == id);
+                ev.Status = status;
+                await db.SaveChangesAsync();
+            }
+            await Assert.ThrowsAsync<BusinessRuleException>(() => Register(id, 2));
+        }
+        await using var verify = new EventPilotDbContext(options);
+        Assert.False(await verify.Registrations.AnyAsync(x => x.EventId == id));
     }
 }

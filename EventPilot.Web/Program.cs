@@ -33,19 +33,16 @@ builder.AddOperationalServices();
 
 builder.Services.Configure<JwtOptions>(builder.Configuration.GetSection("Jwt"));
 builder.Services.Configure<EmailOptions>(builder.Configuration.GetSection("Email"));
-var appBaseUrl = builder.Configuration["App:BaseUrl"];
-if (!Uri.TryCreate(appBaseUrl, UriKind.Absolute, out var appBaseUri)
-    || (appBaseUri.Scheme != Uri.UriSchemeHttp && appBaseUri.Scheme != Uri.UriSchemeHttps)
-    || !string.IsNullOrEmpty(appBaseUri.Query)
-    || !string.IsNullOrEmpty(appBaseUri.Fragment)
-    || !string.IsNullOrEmpty(appBaseUri.UserInfo))
-{
-    throw new InvalidOperationException("App:BaseUrl must be an absolute HTTP(S) URL without credentials, a query, or a fragment.");
-}
-
-appBaseUri = new Uri(appBaseUri.AbsoluteUri.TrimEnd('/') + "/");
+// The React frontend hosts the reset-password screen that emailed links point at.
+var frontendBaseUri = EventPilot.Web.FrontendConfiguration.GetFrontendBaseUri(builder.Configuration);
 builder.Services.Configure<PasswordResetOptions>(options =>
-    options.ResetLinkBase = appBaseUri.AbsoluteUri);
+    options.ResetLinkBase = frontendBaseUri.AbsoluteUri);
+var corsOrigins = EventPilot.Web.FrontendConfiguration.GetAllowedOrigins(builder.Configuration);
+builder.Services.AddCors(options => options.AddPolicy(EventPilot.Web.FrontendConfiguration.CorsPolicy, policy =>
+    policy.WithOrigins(corsOrigins)
+        .AllowAnyHeader()
+        .AllowAnyMethod()
+        .WithExposedHeaders("X-Trace-Id", "Retry-After")));
 
 builder.Services.AddDbContextFactory<EventPilotDbContext>(options =>
     options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection")));
@@ -148,25 +145,6 @@ builder.Services.AddMediatR(cfg =>
     cfg.RegisterServicesFromAssembly(typeof(ApplicationAssemblyMarker).Assembly);
 });
 
-builder.Services.AddHttpClient("LocalApi", client =>
-{
-    client.BaseAddress = appBaseUri;
-})
-.ConfigurePrimaryHttpMessageHandler(() =>
-{
-    // Allow local certificates in Development.
-    if (builder.Environment.IsDevelopment())
-    {
-        return new HttpClientHandler
-        {
-            ServerCertificateCustomValidationCallback =
-                HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
-        };
-    }
-
-    return new HttpClientHandler();
-});
-
 builder.Services.AddControllers().AddJsonOptions(options =>
     options.JsonSerializerOptions.Converters.Add(new EventPilot.Web.Serialization.UtcDateTimeConverter()))
     .ConfigureApiBehaviorOptions(options =>
@@ -204,32 +182,21 @@ builder.Services.AddSwaggerGen(options =>
     options.OperationFilter<EventPilot.Web.SwaggerAuthorizationFilter>();
 });
 
-
-builder.Services.AddRazorPages();
-
-builder.Services.AddDistributedMemoryCache();
-
-builder.Services.AddSession(options =>
-{
-    options.Cookie.HttpOnly = true;
-    options.Cookie.IsEssential = true;
-});
-
 var app = builder.Build();
 app.UseMiddleware<RequestTelemetryMiddleware>();
 app.UseSerilogRequestLogging(EventPilot.Web.LoggingConfiguration.ConfigureRequestLogging);
-app.UseExceptionHandler("/Error");
+// Pure API: ApiExceptionHandler writes the safe JSON envelope for every unhandled error.
+app.UseExceptionHandler();
 app.UseStatusCodePages(async context =>
 {
     var response = context.HttpContext.Response;
-    if (context.HttpContext.Request.Path.StartsWithSegments("/api"))
-        await response.WriteAsJsonAsync(ApiResult.Failure(response.StatusCode switch
-        {
-            404 => "Resource not found.",
-            405 => "HTTP method not allowed.",
-            415 => "Unsupported media type.",
-            _ => "Request failed."
-        }));
+    await response.WriteAsJsonAsync(ApiResult.Failure(response.StatusCode switch
+    {
+        404 => "Resource not found.",
+        405 => "HTTP method not allowed.",
+        415 => "Unsupported media type.",
+        _ => "Request failed."
+    }));
 });
 
 if (!app.Environment.IsDevelopment())
@@ -249,11 +216,10 @@ app.UseSwaggerUI(options =>
 });
 
 app.UseHttpsRedirection();
-app.UseStaticFiles();
 
 app.UseRouting();
 
-app.UseSession();
+app.UseCors(EventPilot.Web.FrontendConfiguration.CorsPolicy);
 
 app.UseAuthentication();
 app.UseRateLimiter();
@@ -261,7 +227,6 @@ app.UseAuthorization();
 
 app.MapControllers();
 app.MapOperationalEndpoints();
-app.MapRazorPages();
 
 app.Run();
 

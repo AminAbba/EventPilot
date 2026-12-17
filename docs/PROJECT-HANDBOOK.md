@@ -2,11 +2,11 @@
 
 **Edition:** API MVP, September 2026  
 **Audience:** developers, reviewers, testers, and operators  
-**Scope:** the backend API and Swagger workflows. Razor UI improvements, live SMTP delivery verification, and payment processing are outside this delivery.
+**Scope:** the backend API and Swagger workflows. The user interface is a separate React + TypeScript application that consumes this API; live SMTP delivery verification and payment processing are outside this delivery.
 
 ## 1. Product purpose and MVP boundaries
 
-EventPilot enables users to discover events, organize their own events, register for available seats, and review their registrations. The MVP is a single deployable ASP.NET Core application backed by SQL Server. Redis is an optional read optimization; it is not a system of record.
+EventPilot enables users to discover events, organize their own events, register for available seats, and review their registrations. The MVP backend is a single deployable ASP.NET Core API backed by SQL Server; it serves JSON only, no HTML pages. The React + TypeScript frontend is built and hosted separately and calls the API cross-origin with Bearer tokens. Redis is an optional read optimization; it is not a system of record.
 
 The primary workflow is:
 
@@ -30,14 +30,14 @@ Excluded capabilities include payment gateways, refunds, tickets, QR codes, wait
 | `EventPilot.Domain` | Event and registration entities, lifecycle enums | No application or infrastructure dependency |
 | `EventPilot.Application` | Commands, queries, handlers, DTOs, validators, business rules, abstractions | Domain, MediatR, FluentValidation |
 | `EventPilot.Infrastructure` | SQL persistence, transactions, Identity, JWT generation, email adapter, Redis cache | Application, Domain, EF Core, SQL Server, Identity, StackExchange.Redis |
-| `EventPilot.Web` | Controllers, authentication, dependency injection, serialization, exception handling, Swagger, operational endpoints | Application, Infrastructure, ASP.NET Core, Serilog, OpenTelemetry |
+| `EventPilot.Web` | Controllers, authentication, CORS, dependency injection, serialization, exception handling, Swagger, operational endpoints | Application, Infrastructure, ASP.NET Core, Serilog, OpenTelemetry |
 | `EventPilot.Tests` | xUnit unit, HTTP, SQL, concurrency, cache, and telemetry tests | Web and its referenced projects |
 
 All projects target .NET 10. Package versions are declared in the project files. The application uses a monolithic deployment with logical architectural boundaries; it does not introduce distributed command processing.
 
 ```mermaid
 flowchart LR
-    Client[Swagger or API client] --> Web[Web controllers and JWT validation]
+    Client[React frontend, Swagger, or API client] --> Web[Web controllers, CORS, and JWT validation]
     Web --> App[Application handlers and validation]
     App --> Infra[Infrastructure adapters]
     Infra --> SQL[(SQL Server)]
@@ -135,7 +135,7 @@ Successful login returns `data.accessToken`, `data.expiresAtUtc`, and `data.toke
 
 Every authenticated request verifies the JWT signature, issuer, audience, expiry, account existence, lockout, security stamp, and current role membership against SQL Server. Authentication results, roles, and security stamps are not cached. Logout rotates the stamp and revokes sessions on all devices. Password reset and organizer enrollment also rotate the stamp. No refresh-token mechanism is included.
 
-Forgot-password returns the same generic message for known/unknown addresses and delivery failure. Reset links contain a base64url-encoded Identity token with a one-hour lifetime. Successful reset invalidates prior tokens and sessions. SMTP delivery is deferred from MVP verification; automated tests capture outgoing messages and exercise real Identity reset tokens without emailing users.
+Forgot-password returns the same generic message for known/unknown addresses and delivery failure. Reset links point at the React app, `<Frontend:BaseUrl>/reset-password?email=...&token=...`, and contain a base64url-encoded Identity token with a one-hour lifetime. The frontend submits email, token, and new password to `POST /api/auth/reset-password`. Successful reset invalidates prior tokens and sessions. SMTP delivery is deferred from MVP verification; automated tests capture outgoing messages and exercise real Identity reset tokens without emailing users.
 
 Authentication limits are per IP, per application instance, per minute: login 10, registration 5, forgot/reset combined 5. Identity also applies a five-failure account lockout for five minutes. Configure trusted proxy forwarding before using these IP limits behind a reverse proxy. Distributed rate limiting is a future deployment requirement if multiple API replicas are introduced.
 
@@ -288,13 +288,13 @@ Paged `data` contains `items`, `pageNumber`, `pageSize`, `totalCount`, `totalPag
 | 429 | Rate limit; respect `Retry-After` |
 | 500 | Unexpected failure; retain `X-Trace-Id` for investigation |
 
-Malformed JSON/model binding, API 404/405/415, authentication failures, and handled exceptions use consistent API error responses. Unexpected internal exception details are not exposed.
+Malformed JSON/model binding, 404/405/415 on any path (including former page routes such as `/` or `/Login`), authentication failures, and handled exceptions use consistent API error responses. `ApiExceptionHandler` maps every unhandled exception, on any path, to the JSON envelope; unexpected internal exception details are not exposed.
 
 ## 8. Redis caching design
 
 Caching is disabled by default so Redis is not a prerequisite for running the API. Enable it with `Cache__Enabled=true` and `ConnectionStrings__Redis`.
 
-Cached reads are event details, public event pages, and organizer event pages. These contain event information and seat summaries, not attendee identities. Account/JWT/reset data, profile data, attendee lists/history, ownership decisions, and registration writes are not cached. The event cache uses a dedicated keyed DI registration and does not replace the Razor session cache.
+Cached reads are event details, public event pages, and organizer event pages. These contain event information and seat summaries, not attendee identities. Account/JWT/reset data, profile data, attendee lists/history, ownership decisions, and registration writes are not cached. The event cache uses a dedicated keyed DI registration.
 
 Before reusing a cached detail response, the repository checks current visibility and the committed event row version in SQL. Before reusing a cached page, it computes the authorized/filtered page's IDs, versions, total count, and pagination in SQL. Public date filtering therefore still runs on every request, even with warm cache entries.
 
@@ -357,7 +357,6 @@ Prerequisites: .NET 10 SDK and SQL Server. Docker is optional for the supplied R
 dotnet restore EventPilot.slnx
 $eventPilotKey = [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 dotnet user-secrets set "Jwt:Key" "$eventPilotKey" --project EventPilot.Web
-dotnet user-secrets set "App:BaseUrl" "https://localhost:7287/" --project EventPilot.Web
 dotnet user-secrets set "ConnectionStrings:DefaultConnection" "Server=.;Database=EventPilotDb;Integrated Security=true;TrustServerCertificate=true" --project EventPilot.Web
 dotnet tool install dotnet-ef --tool-path .tools --version 10.0.2
 .\.tools\dotnet-ef database update --project EventPilot.Infrastructure --startup-project EventPilot.Web
@@ -365,7 +364,7 @@ dotnet dev-certs https --trust
 dotnet run --project EventPilot.Web --launch-profile https
 ```
 
-If the local EF tool already exists, do not reinstall it. Open `https://localhost:7287/swagger`. The development HTTP profile uses port 5067 and overrides the base URL accordingly.
+If the local EF tool already exists, do not reinstall it. Open `https://localhost:7287/swagger`; the development HTTP profile uses port 5067. Development configuration points `Frontend:BaseUrl` at `http://localhost:5173/` and allows the Vite dev-server origin `http://localhost:5173` through CORS, so a local React app can call the API without extra setup.
 
 For optional Redis and telemetry on a machine with Docker:
 
@@ -385,7 +384,8 @@ Open the local dashboard at `http://localhost:18888`. The Compose dashboard is l
 | `Jwt__Key` | Required signing secret, at least 32 UTF-8 bytes |
 | `Jwt__Issuer`, `Jwt__Audience` | Token issuer/audience; defaults EventPilot |
 | `Jwt__ExpireMinutes` | 1–1440; default 60 |
-| `App__BaseUrl` | Required trusted public HTTP(S) base URL for reset links/local API client |
+| `Frontend__BaseUrl` | Required trusted HTTP(S) base URL of the React app, without credentials, query, or fragment; reset emails link to `<base>/reset-password`. Development: `http://localhost:5173/` |
+| `Cors__AllowedOrigins__0`, `__1`, ... | Exact browser origins (scheme, host, port) allowed to call the API. Wildcards, paths, and credentials are rejected at startup. Empty outside Development unless set (no cross-origin access); Development allows `http://localhost:5173`. Credentials are not allowed; `X-Trace-Id` and `Retry-After` are exposed to the browser |
 | `Cache__Enabled` | false by default |
 | `ConnectionStrings__Redis` | Required only when cache is enabled |
 | `Cache__TtlSeconds` | 60 |
@@ -411,7 +411,9 @@ SQL tests create unique disposable `EventPilot_SeatTests_*` databases, apply rea
 
 Set `EVENTPILOT_TEST_REDIS` to run the real Redis integration test. Without it, that test is explicitly skipped. Provide a reachable Redis instance manually. Cache correctness/outage tests use controlled local cache adapters and run independently of a Redis installation.
 
-Coverage includes validation, ownership, visibility, UTC/offset round trips, bounded price filters, ended-event discovery, unique registration, last-seat races, cancellation/rejoin, capacity updates, stale edits, actual SQL deadlock-victim recovery, schema constraints, real Identity authentication/reset/logout, rate limits, history, safe logging, versioned cache behavior, outage fallback, and trace correlation.
+Coverage includes validation, ownership, visibility, UTC/offset round trips, bounded price filters, ended-event discovery, unique registration, last-seat races, cancellation/rejoin, capacity updates, stale edits, actual SQL deadlock-victim recovery, schema constraints, real Identity authentication/reset/logout, rate limits, history, safe logging, versioned cache behavior, outage fallback, trace correlation, frontend reset links, CORS for allowed and rejected origins, and JSON errors on non-API paths.
+
+Tests are tagged `Category=Unit` (no SQL Server needed) or `Category=Integration`. Run `dotnet test EventPilot.Tests/EventPilot.Tests.csproj --no-restore --filter Category=Unit` for fast feedback.
 
 SMTP is replaced with a capture/failure sender. Passing tests do not prove delivery by an external mail provider. Local trace tests do not prove connectivity to a deployed collector.
 
@@ -431,18 +433,19 @@ Install the local dotnet-ef tool as described in the setup instructions before g
 
 1. Choose an IIS or Linux service/container host with SQL Server connectivity and prepare a staging environment.
 2. Back up the target database, review the migration script, and apply it through a controlled migration step. The API does not automatically migrate on startup.
-3. Inject configuration and secrets; configure HTTPS, trusted proxy headers, persistent Data Protection keys, log collection, and the OTLP destination.
+3. Inject configuration and secrets, including `Frontend__BaseUrl` and the production `Cors__AllowedOrigins`; configure HTTPS, trusted proxy headers, persistent Data Protection keys, log collection, and the OTLP destination.
 4. Deploy the verified artifact to staging, then check /health/ready, public discovery, and an authenticated smoke workflow with dedicated test accounts.
 5. After reviewing staging results, deploy the same artifact to production and repeat the smoke checks. Preserve the previous artifact for rollback.
 6. If smoke checks fail, restore the previous application artifact only when compatible with the database schema. Database rollback requires a separately reviewed reverse migration or backup restore.
 
-Persist ASP.NET Core Data Protection keys across restarts and share them if multiple instances are ever used; otherwise password-reset tokens can become invalid after redeployment. The current single-instance rate limiter and Razor session storage must also be revisited before scaling out. API seat correctness remains database-coordinated.
+Persist ASP.NET Core Data Protection keys across restarts and share them if multiple instances are ever used; otherwise password-reset tokens can become invalid after redeployment. The current single-instance rate limiter must also be revisited before scaling out. API seat correctness remains database-coordinated.
 
 ## 13. Operational troubleshooting
 
 | Symptom | First checks |
 |---|---|
-| Startup refuses to run | Required JWT/base URL, cache option ranges, Redis connection setting when enabled |
+| Startup refuses to run | Required JWT, `Frontend:BaseUrl`, `Cors:AllowedOrigins` format, cache option ranges, Redis connection setting when enabled |
+| Browser reports a CORS error | The page's exact origin (scheme, host, and port) is listed in `Cors:AllowedOrigins` |
 | 401 after logout/reset | Expected security-stamp revocation; obtain a new token |
 | 409 on event update | GET the latest row version; check capacity against confirmed count |
 | Registration rejected despite free seats | Publication/deletion state and start-time cutoff |
@@ -454,6 +457,6 @@ Persist ASP.NET Core Data Protection keys across restarts and share them if mult
 
 ## 14. MVP acceptance and remaining deployment work
 
-The API implementation covers the agreed MVP workflows and the review corrections. Redis and telemetry integrations are optional, configurable additions. Razor UI redesign and live SMTP testing remain out of scope by agreement.
+The API implementation covers the agreed MVP workflows and the review corrections. Redis and telemetry integrations are optional, configurable additions. The former Razor Pages UI has been removed; the user interface is a separate React + TypeScript application. Live SMTP testing remains out of scope by agreement.
 
 Code completion is distinct from a deployed production sign-off. Before public release, run the manual verification commands with a real Redis service, configure the chosen host and collector, apply migrations, verify backups and HTTPS, and run a deployment smoke test. Do not describe those external checks as completed merely because the local build passes.

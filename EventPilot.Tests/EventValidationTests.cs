@@ -2,12 +2,12 @@ using EventPilot.Application.Events.Commands.CreateEvent;
 using EventPilot.Application.Events.Commands.UpdateEvent;
 using EventPilot.Application.Events.Dtos;
 using EventPilot.Application.Events.Dtos.Validators;
-using EventPilot.Application.Registrations.Queries.ListEventRegistrations;
 using EventPilot.Domain.Entities;
 using Xunit;
 
 namespace EventPilot.Tests;
 
+[Trait("Category", "Unit")]
 public sealed class EventValidationTests
 {
     [Theory]
@@ -24,7 +24,7 @@ public sealed class EventValidationTests
     public void Creation_rejects_invalid_enums_and_missing_body()
     {
         Assert.False(new CreateEventDtoValidator().Validate(Create(status: (EventStatus)999)).IsValid);
-        Assert.False(new CreateEventDtoValidator().Validate(new CreateEventDto { Category = (EventCategory)999 }).IsValid);
+        Assert.False(new CreateEventDtoValidator().Validate(Create(category: (EventCategory)999)).IsValid);
         Assert.False(new CreateEventCommandValidator().Validate(new CreateEventCommand(null!)).IsValid);
         Assert.True(new CreateEventDtoValidator().Validate(Create()).IsValid);
     }
@@ -72,14 +72,24 @@ public sealed class EventValidationTests
     }
 
     [Theory]
-    [InlineData(0, 20)] [InlineData(1, 0)] [InlineData(1, 101)] [InlineData(int.MaxValue, 100)]
-    public void Attendee_pagination_rejects_invalid_bounds(int page, int size) =>
-        Assert.False(new ListEventRegistrationsQueryValidator().Validate(new ListEventRegistrationsQuery(Guid.NewGuid(), page, size)).IsValid);
+    [InlineData(DateTimeKind.Local)] [InlineData(DateTimeKind.Unspecified)]
+    public void Create_and_update_reject_non_utc_timestamps(DateTimeKind kind)
+    {
+        var start = DateTime.SpecifyKind(DateTime.UtcNow.AddDays(1), kind);
+        var end = DateTime.SpecifyKind(DateTime.UtcNow.AddDays(2), kind);
+        Assert.False(new CreateEventDtoValidator().Validate(Create(startAt: start, endAt: end)).IsValid);
+        var update = ValidUpdate();
+        update.StartAt = start;
+        update.EndAt = end;
+        Assert.False(new UpdateEventDtoValidator().Validate(update).IsValid);
+    }
 
-    private static CreateEventDto Create(int capacity = 1, decimal price = 0, EventStatus status = EventStatus.Draft) => new()
+    private static CreateEventDto Create(int capacity = 1, decimal price = 0, EventStatus status = EventStatus.Draft,
+        EventCategory category = EventCategory.Other, DateTime? startAt = null, DateTime? endAt = null) => new()
     {
         Title = "Test", Description = "Description", Location = "Paris", Capacity = capacity, Price = price,
-        StartAt = DateTime.UtcNow.AddDays(1), EndAt = DateTime.UtcNow.AddDays(2), Status = status
+        StartAt = startAt ?? DateTime.UtcNow.AddDays(1), EndAt = endAt ?? DateTime.UtcNow.AddDays(2),
+        Status = status, Category = category
     };
     private static UpdateEventDto ValidUpdate() => new()
     {

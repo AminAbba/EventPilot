@@ -8,7 +8,7 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
-public sealed partial class RegistrationCapacityTests
+public sealed partial class SqlIntegrationTests
 {
     [Fact]
     public async Task Sql_server_deadlock_victim_is_rolled_back_and_retried_without_duplicate_seats()

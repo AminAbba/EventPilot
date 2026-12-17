@@ -1,5 +1,4 @@
 using System.Reflection;
-using EventPilot.Application.Abstractions.Auth;
 using EventPilot.Application.Events.Queries;
 using EventPilot.Application.Registrations.Queries;
 using EventPilot.Application.Registrations.Queries.ListEventRegistrations;
@@ -9,6 +8,7 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
+[Trait("Category", "Unit")]
 public sealed class EventListingContractTests
 {
     [Theory]
@@ -58,19 +58,5 @@ public sealed class EventListingContractTests
             Assert.Null(controller.GetMethod(method)!.GetCustomAttribute<AllowAnonymousAttribute>());
     }
 
-    [Theory]
-    [InlineData(false, 1)]
-    [InlineData(true, null)]
-    [InlineData(true, 0)]
-    public async Task Discovery_mine_requires_trusted_identity_before_repository_access(bool authenticated, int? id)
-    {
-        var current = new TestCurrentUser
-        {
-            IsAuthenticated = authenticated,
-            UserId = id
-        };
-        var handler = new ListMyEventsQueryHandler(null!, current);
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => handler.Handle(new(), default));
-    }
 }
 

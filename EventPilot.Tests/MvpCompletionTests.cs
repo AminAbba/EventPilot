@@ -27,6 +27,7 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
+[Trait("Category", "Unit")]
 public sealed class UtcContractTests
 {
     private static readonly JsonSerializerOptions Json = new() { Converters = { new UtcDateTimeConverter() } };
@@ -62,7 +63,7 @@ public sealed class UtcContractTests
     }
 }
 
-public sealed partial class RegistrationCapacityTests
+public sealed partial class SqlIntegrationTests
 {
     private static EventReadCache ReadCache(IDistributedCache backend) => new(backend,
         Options.Create(new EventCacheOptions { Enabled = true, TimeoutMilliseconds = 100 }),
