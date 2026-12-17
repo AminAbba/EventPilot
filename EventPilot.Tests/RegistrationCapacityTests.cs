@@ -21,10 +21,13 @@ using Xunit;
 namespace EventPilot.Tests;
 
 // One disposable database per test run (see SqlDatabaseFixture); every test starts from an emptied
-// database with the same seed: users 1-2 are organizers, users 3-12 are plain users.
+// database with the same seed: users 1-12 have the User role; user 1 owns Workspace1 and user 2 owns
+// Workspace2, each as its only member. Event() creates events in Workspace1.
 [Trait("Category", "Integration")]
 public sealed partial class SqlIntegrationTests(SqlDatabaseFixture database) : IAsyncLifetime, IClassFixture<SqlDatabaseFixture>
 {
+    private static readonly Guid Workspace1 = new("10000000-0000-0000-0000-000000000001");
+    private static readonly Guid Workspace2 = new("20000000-0000-0000-0000-000000000002");
     private readonly string databaseName = database.DatabaseName;
     private readonly DbContextOptions<EventPilotDbContext> options = database.Options;
     public async Task InitializeAsync()
@@ -33,19 +36,25 @@ public sealed partial class SqlIntegrationTests(SqlDatabaseFixture database) : I
         await using var db = new EventPilotDbContext(options);
         db.Users.AddRange(Enumerable.Range(1, 12).Select(id => new ApplicationUser {
             UserName = $"user{id}", NormalizedUserName = $"USER{id}", SecurityStamp = "integration-test-stamp",
-            Email = $"user{id}@example.com", FirstName = "User", LastName = id.ToString()
+            Email = $"user{id}@example.com", NormalizedEmail = $"USER{id}@EXAMPLE.COM", FirstName = "User", LastName = id.ToString()
         }));
         // SQL Server assigns user IDs 1 through 12.
 
         await db.SaveChangesAsync();
         var userRole = await db.Roles.SingleAsync(x => x.NormalizedName == "USER");
-        var organizerRole = await db.Roles.SingleAsync(x => x.NormalizedName == "ORGANIZER");
         foreach (var user in await db.Users.ToListAsync())
-        {
             db.UserRoles.Add(new IdentityUserRole<int> { UserId = user.Id, RoleId = userRole.Id });
-            if (user.Id <= 2)
-                db.UserRoles.Add(new IdentityUserRole<int> { UserId = user.Id, RoleId = organizerRole.Id });
+        foreach (var (workspaceId, owner) in new[] { (Workspace1, 1), (Workspace2, 2) })
+        {
+            db.Workspaces.Add(new Workspace { Id = workspaceId, Name = $"Workspace {owner}" });
+            db.WorkspaceMembers.Add(new WorkspaceMember { WorkspaceId = workspaceId, UserId = owner, Role = WorkspaceRole.Owner });
         }
+        await db.SaveChangesAsync();
+    }
+    private async Task AddMember(Guid workspaceId, int userId, WorkspaceRole role)
+    {
+        await using var db = new EventPilotDbContext(options);
+        db.WorkspaceMembers.Add(new WorkspaceMember { WorkspaceId = workspaceId, UserId = userId, Role = role });
         await db.SaveChangesAsync();
     }
     public Task DisposeAsync() => Task.CompletedTask; // The next test resets; the fixture drops the database.
@@ -53,7 +62,7 @@ public sealed partial class SqlIntegrationTests(SqlDatabaseFixture database) : I
     {
         await using var db = new EventPilotDbContext(options);
         var ev = new Event { Id = Guid.NewGuid(), Title = "Test", Description = "Test", Location = "Test",
-            Capacity = capacity, Status = EventStatus.Published, OrganizerUserId = 1,
+            Capacity = capacity, Status = EventStatus.Published, OrganizerUserId = 1, WorkspaceId = Workspace1,
             StartAt = DateTime.UtcNow.AddDays(1), EndAt = DateTime.UtcNow.AddDays(2) };
         db.Events.Add(ev);
         await db.SaveChangesAsync();
@@ -154,7 +163,7 @@ public sealed partial class SqlIntegrationTests(SqlDatabaseFixture database) : I
         await using var db = new EventPilotDbContext(options);
         var repository = new EventRepository(db, new EfUnitOfWork(db));
         var version = await db.Events.Where(x => x.Id == id).Select(x => x.RowVersion).SingleAsync();
-        await Assert.ThrowsAsync<BusinessRuleException>(() => repository.UpdateAsync(id, 1,
+        await Assert.ThrowsAsync<BusinessRuleException>(() => repository.UpdateAsync(Workspace1, id, WorkspaceRole.Owner,
             new UpdateEventDto { Title = "Test", Description = "Test", Location = "Test", Capacity = 1,
                 RowVersion = version, StartAt = DateTime.UtcNow.AddDays(1), EndAt = DateTime.UtcNow.AddDays(2) }, default));
     }

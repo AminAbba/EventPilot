@@ -7,6 +7,7 @@ using EventPilot.Application.Events.Dtos;
 using EventPilot.Application.Registrations.Queries;
 using EventPilot.Application.Users.Commands.DeleteAccount;
 using EventPilot.Application.Users.Dtos;
+using EventPilot.Application.Workspaces;
 using EventPilot.Domain.Entities;
 using EventPilot.Domain.Enums;
 using EventPilot.Infrastructure.Identity;
@@ -99,12 +100,12 @@ public sealed partial class SqlIntegrationTests
     private static HttpRequestMessage DeleteAccountRequest(string password) =>
         new(HttpMethod.Delete, "/api/users/me") { Content = JsonContent.Create(new { password }) };
 
-    private async Task<Guid> AddEvent(int organizerId, TimeSpan startsIn, TimeSpan lasts,
+    private async Task<Guid> AddEvent(Guid workspaceId, int organizerId, TimeSpan startsIn, TimeSpan lasts,
         EventStatus status = EventStatus.Published, int capacity = 1)
     {
         await using var db = new EventPilotDbContext(options);
         var ev = new Event { Id = Guid.NewGuid(), Title = "Soft delete", Description = "Test", Location = "Test",
-            Capacity = capacity, Status = status, OrganizerUserId = organizerId,
+            Capacity = capacity, Status = status, OrganizerUserId = organizerId, WorkspaceId = workspaceId,
             StartAt = DateTime.UtcNow.Add(startsIn), EndAt = DateTime.UtcNow.Add(startsIn + lasts) };
         db.Events.Add(ev);
         await db.SaveChangesAsync();
@@ -134,9 +135,9 @@ public sealed partial class SqlIntegrationTests
         var login = await LoginAccount(client);
         var accountId = login.UserId!.Value;
         Authorize(client, login.AccessToken!);
-        var upcoming = await AddEvent(1, TimeSpan.FromDays(1), TimeSpan.FromHours(2));
+        var upcoming = await AddEvent(Workspace1, 1, TimeSpan.FromDays(1), TimeSpan.FromHours(2));
         Assert.Equal(HttpStatusCode.OK, (await client.PostAsync($"/api/events/{upcoming}/registrations", null)).StatusCode);
-        var started = await AddEvent(1, TimeSpan.FromHours(-1), TimeSpan.FromHours(3));
+        var started = await AddEvent(Workspace1, 1, TimeSpan.FromHours(-1), TimeSpan.FromHours(3));
         await AddConfirmedRegistration(started, accountId);
         using var attendee = Client(api, 3);
         await AssertError(await attendee.PostAsync($"/api/events/{upcoming}/registrations", null), HttpStatusCode.Conflict);
@@ -169,22 +170,31 @@ public sealed partial class SqlIntegrationTests
         }
     }
 
+    private static async Task<Guid> CreateWorkspace(HttpClient client, string name = "My team")
+    {
+        var response = await client.PostAsJsonAsync("/api/workspaces", new { name });
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<ApiResult<Guid>>())!.Data;
+    }
+
     [Fact]
-    public async Task Deleting_an_organizer_cancels_and_hides_their_events_that_have_not_ended()
+    public async Task Deleting_the_only_member_of_a_workspace_deletes_it_and_cancels_its_events_that_have_not_ended()
     {
         await using var api = AccountApi(new CapturedMail());
         using var client = Client(api);
         await RegisterAccount(client);
-        Authorize(client, (await LoginAccount(client)).AccessToken!);
-        Assert.Equal(HttpStatusCode.OK, (await client.PostAsync("/api/users/me/organizer", null)).StatusCode);
         var login = await LoginAccount(client);
-        var organizerId = login.UserId!.Value;
+        var ownerId = login.UserId!.Value;
         Authorize(client, login.AccessToken!);
-        var published = await AddEvent(organizerId, TimeSpan.FromDays(1), TimeSpan.FromHours(2), capacity: 5);
-        var ongoing = await AddEvent(organizerId, TimeSpan.FromHours(-1), TimeSpan.FromHours(3), capacity: 5);
-        var draft = await AddEvent(organizerId, TimeSpan.FromDays(2), TimeSpan.FromHours(2), EventStatus.Draft);
-        var ended = await AddEvent(organizerId, TimeSpan.FromDays(-2), TimeSpan.FromHours(2), capacity: 5);
-        var otherOrganizers = await AddEvent(1, TimeSpan.FromDays(1), TimeSpan.FromHours(2));
+        var workspace = await CreateWorkspace(client);
+        var published = await AddEvent(workspace, ownerId, TimeSpan.FromDays(1), TimeSpan.FromHours(2), capacity: 5);
+        var ongoing = await AddEvent(workspace, ownerId, TimeSpan.FromHours(-1), TimeSpan.FromHours(3), capacity: 5);
+        var draft = await AddEvent(workspace, ownerId, TimeSpan.FromDays(2), TimeSpan.FromHours(2), EventStatus.Draft);
+        var ended = await AddEvent(workspace, ownerId, TimeSpan.FromDays(-2), TimeSpan.FromHours(2), capacity: 5);
+        var otherWorkspaces = await AddEvent(Workspace1, 1, TimeSpan.FromDays(1), TimeSpan.FromHours(2));
+        // An event the account created in someone else's workspace belongs to that workspace and stays.
+        await AddMember(Workspace2, ownerId, WorkspaceRole.Organizer);
+        var createdElsewhere = await AddEvent(Workspace2, ownerId, TimeSpan.FromDays(1), TimeSpan.FromHours(2));
         await AddConfirmedRegistration(published, 3);
         await AddConfirmedRegistration(ended, 4);
         using var anonymous = Client(api);
@@ -197,20 +207,64 @@ public sealed partial class SqlIntegrationTests
         Assert.Equal(new AccountDeletionResult(RegistrationsCancelled: 0, EventsCancelled: 3), result);
         var listing = (await anonymous.GetFromJsonAsync<ApiResult<PagedResult<EventDto>>>("/api/events?pageSize=100"))!.Data!;
         Assert.DoesNotContain(listing.Items, x => x.Id == published || x.Id == ongoing);
-        Assert.Contains(listing.Items, x => x.Id == otherOrganizers);
+        Assert.Contains(listing.Items, x => x.Id == otherWorkspaces);
+        Assert.Contains(listing.Items, x => x.Id == createdElsewhere);
         await AssertError(await anonymous.GetAsync($"/api/events/{published}"), HttpStatusCode.NotFound);
         await using var db = new EventPilotDbContext(options);
-        var statuses = await db.Events.Where(x => x.OrganizerUserId == organizerId).ToDictionaryAsync(x => x.Id, x => x.Status);
+        var statuses = await db.Events.Where(x => x.WorkspaceId == workspace).ToDictionaryAsync(x => x.Id, x => x.Status);
         Assert.Equal(EventStatus.Cancelled, statuses[published]);
         Assert.Equal(EventStatus.Cancelled, statuses[ongoing]);
         Assert.Equal(EventStatus.Cancelled, statuses[draft]);
         Assert.Equal(EventStatus.Published, statuses[ended]); // Ended events stay as history.
         Assert.Equal(RegistrationStatus.Cancelled, await RegistrationStatusOf(published, 3));
         Assert.Equal(RegistrationStatus.Confirmed, await RegistrationStatusOf(ended, 4));
+        Assert.True((await db.Workspaces.SingleAsync(x => x.Id == workspace)).IsDeleted);
+        Assert.False(await db.WorkspaceMembers.AnyAsync(x => x.WorkspaceId == Workspace2 && x.UserId == ownerId));
+        Assert.Equal(EventStatus.Published, (await db.Events.SingleAsync(x => x.Id == createdElsewhere)).Status);
         // Attendees still see the cancelled event in their own history.
         using var attendee = Client(api, 3);
         var history = (await attendee.GetFromJsonAsync<ApiResult<PagedResult<MyRegistrationDto>>>("/api/users/me/registrations"))!.Data!;
         Assert.Contains(history.Items, x => x.EventId == published);
+    }
+
+    [Fact]
+    public async Task Owner_of_a_shared_workspace_must_transfer_ownership_before_deleting_their_account()
+    {
+        await using var api = AccountApi(new CapturedMail());
+        using var client = Client(api);
+        await RegisterAccount(client);
+        var login = await LoginAccount(client);
+        var ownerId = login.UserId!.Value;
+        Authorize(client, login.AccessToken!);
+        var workspace = await CreateWorkspace(client);
+        await AddMember(workspace, 3, WorkspaceRole.Viewer);
+        var upcoming = await AddEvent(workspace, ownerId, TimeSpan.FromDays(1), TimeSpan.FromHours(2), capacity: 5);
+        var attending = await AddEvent(Workspace1, 1, TimeSpan.FromDays(1), TimeSpan.FromHours(2));
+        Assert.Equal(HttpStatusCode.OK, (await client.PostAsync($"/api/events/{attending}/registrations", null)).StatusCode);
+
+        await AssertError(await client.SendAsync(DeleteAccountRequest("StrongPassword1!")), HttpStatusCode.Conflict);
+
+        // Nothing changed: the account, its seat, the workspace and its event are all intact.
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/users/me")).StatusCode);
+        Assert.Equal(RegistrationStatus.Confirmed, await RegistrationStatusOf(attending, ownerId));
+        await using (var db = new EventPilotDbContext(options))
+        {
+            Assert.False((await db.Workspaces.SingleAsync(x => x.Id == workspace)).IsDeleted);
+            Assert.Equal(EventStatus.Published, (await db.Events.SingleAsync(x => x.Id == upcoming)).Status);
+        }
+
+        Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync($"/api/workspaces/{workspace}/ownership", new { userId = 3 })).StatusCode);
+        var response = await client.SendAsync(DeleteAccountRequest("StrongPassword1!"));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(new AccountDeletionResult(RegistrationsCancelled: 1, EventsCancelled: 0),
+            (await response.Content.ReadFromJsonAsync<ApiResult<AccountDeletionResult>>())!.Data!);
+        // The workspace lives on under its new Owner, without the deleted account.
+        using var newOwner = Client(api, 3);
+        var members = (await newOwner.GetFromJsonAsync<ApiResult<PagedResult<WorkspaceMemberDto>>>($"/api/workspaces/{workspace}/members"))!.Data!;
+        var member = Assert.Single(members.Items);
+        Assert.Equal((3, WorkspaceRole.Owner), (member.UserId, member.Role));
+        Assert.Equal(HttpStatusCode.OK, (await newOwner.GetAsync($"/api/events/{upcoming}")).StatusCode);
     }
 
     [Fact]

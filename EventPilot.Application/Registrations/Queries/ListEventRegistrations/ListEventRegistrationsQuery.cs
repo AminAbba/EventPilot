@@ -4,5 +4,5 @@ using MediatR;
 
 namespace EventPilot.Application.Registrations.Queries.ListEventRegistrations;
 
-public sealed record ListEventRegistrationsQuery(Guid EventId, int PageNumber = 1, int PageSize = 20)
+public sealed record ListEventRegistrationsQuery(Guid WorkspaceId, Guid EventId, int PageNumber = 1, int PageSize = 20)
     : IRequest<PagedResult<ListEventRegistrationsDto>>;

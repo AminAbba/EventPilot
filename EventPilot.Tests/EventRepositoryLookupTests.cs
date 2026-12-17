@@ -1,4 +1,5 @@
 using EventPilot.Application.Events.Dtos;
+using EventPilot.Domain.Entities;
 using EventPilot.Infrastructure.Persistance;
 using EventPilot.Infrastructure.Persistance.Repositories;
 using EventPilot.Infrastructure.Persistence;
@@ -20,7 +21,7 @@ public sealed partial class SqlIntegrationTests
             var repository = new EventRepository(db, new EfUnitOfWork(db));
             var dto = UpdatedEvent();
             dto.RowVersion = await db.Events.Where(x => x.Id == id).Select(x => x.RowVersion).SingleAsync();
-            await repository.UpdateAsync(id, 1, dto, cancellation.Token);
+            await repository.UpdateAsync(Workspace1, id, WorkspaceRole.Owner, dto, cancellation.Token);
         }
 
         await using var verify = new EventPilotDbContext(options);
@@ -39,7 +40,7 @@ public sealed partial class SqlIntegrationTests
         await using (var db = new EventPilotDbContext(options))
         {
             var repository = new EventRepository(db, new EfUnitOfWork(db));
-            await repository.DeleteEvent(id, 1, cancellation.Token);
+            await repository.DeleteEventAsync(Workspace1, id, cancellation.Token);
         }
 
         await using var verify = new EventPilotDbContext(options);
@@ -58,6 +59,7 @@ public sealed partial class SqlIntegrationTests
     public async Task Event_lookup_rejects_missing_or_soft_deleted_event(bool deleted, bool deleteOperation)
     {
         var id = deleted ? await Event() : Guid.NewGuid();
+        var otherWorkspacesEvent = await Event();
         await using var db = new EventPilotDbContext(options);
         if (deleted)
         {
@@ -70,8 +72,13 @@ public sealed partial class SqlIntegrationTests
 
         var repository = new EventRepository(db, new EfUnitOfWork(db));
         await Assert.ThrowsAsync<KeyNotFoundException>(() => deleteOperation
-            ? repository.DeleteEvent(id, 1, default)
-            : repository.UpdateAsync(id, 1, UpdatedEvent(), default));
+            ? repository.DeleteEventAsync(Workspace1, id, default)
+            : repository.UpdateAsync(Workspace1, id, WorkspaceRole.Owner, UpdatedEvent(), default));
+        // An event is only reachable through its own workspace.
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => deleteOperation
+            ? repository.DeleteEventAsync(Workspace2, otherWorkspacesEvent, default)
+            : repository.UpdateAsync(Workspace2, otherWorkspacesEvent, WorkspaceRole.Owner, UpdatedEvent(), default));
+        Assert.False((await db.Events.AsNoTracking().SingleAsync(x => x.Id == otherWorkspacesEvent)).IsDeleted);
         if (deleted)
         {
             var unchanged = await db.Events.IgnoreQueryFilters().AsNoTracking().SingleAsync(x => x.Id == id);
@@ -79,6 +86,12 @@ public sealed partial class SqlIntegrationTests
             Assert.True(unchanged.IsDeleted);
         }
     }
+
+    private static CreateEventDto ValidNewEvent(string title = "New event") => new()
+    {
+        Title = title, Description = "Description", Location = "Paris", Capacity = 5, Status = EventStatus.Published,
+        StartAt = DateTime.UtcNow.AddDays(3), EndAt = DateTime.UtcNow.AddDays(4)
+    };
 
     private static UpdateEventDto UpdatedEvent() => new()
     {

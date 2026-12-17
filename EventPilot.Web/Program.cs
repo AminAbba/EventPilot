@@ -6,6 +6,7 @@ using EventPilot.Application.Common.Behaviors;
 using EventPilot.Application.Events.Commands.CreateEvent;
 using EventPilot.Application.Events.Interfaces;
 using EventPilot.Application.Registrations.Interfaces;
+using EventPilot.Application.Workspaces;
 using EventPilot.Infrastructure.Auth;
 using EventPilot.Infrastructure.Email;
 using EventPilot.Infrastructure.Identity;
@@ -37,6 +38,7 @@ builder.Services.Configure<EmailOptions>(builder.Configuration.GetSection("Email
 var frontendBaseUri = EventPilot.Web.FrontendConfiguration.GetFrontendBaseUri(builder.Configuration);
 builder.Services.Configure<PasswordResetOptions>(options =>
     options.ResetLinkBase = frontendBaseUri.AbsoluteUri);
+builder.Services.Configure<FrontendLinkOptions>(options => options.BaseUrl = frontendBaseUri.AbsoluteUri);
 var corsOrigins = EventPilot.Web.FrontendConfiguration.GetAllowedOrigins(builder.Configuration);
 builder.Services.AddCors(options => options.AddPolicy(EventPilot.Web.FrontendConfiguration.CorsPolicy, policy =>
     policy.WithOrigins(corsOrigins)
@@ -120,12 +122,12 @@ builder.Services
         };
     });
 
-builder.Services.AddAuthorization(options =>
-    options.AddPolicy(AuthorizationPolicies.CanManageEvents, policy =>
-        policy.RequireAuthenticatedUser().RequireRole(AppRoles.Organizer)));
+builder.Services.AddAuthorization();
 
 builder.Services.AddScoped<IEventRepository, EventRepository>();
 builder.Services.AddScoped<IRegistrationRepository, RegistrationRepository>();
+builder.Services.AddScoped<IWorkspaceRepository, WorkspaceRepository>();
+builder.Services.AddScoped<InvitationMailer>();
 builder.Services.AddScoped<IRegistrationSeatStore, RegistrationSeatStore>();
 builder.Services.AddScoped<IUnitOfWork, EfUnitOfWork>();
 

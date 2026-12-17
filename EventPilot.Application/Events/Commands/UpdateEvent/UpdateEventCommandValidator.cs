@@ -7,7 +7,8 @@ public sealed class UpdateEventCommandValidator : AbstractValidator<UpdateEventC
 {
     public UpdateEventCommandValidator()
     {
-        RuleFor(x => x.eventId).NotEmpty();
+        RuleFor(x => x.WorkspaceId).NotEmpty();
+        RuleFor(x => x.EventId).NotEmpty();
         RuleFor(x => x.updateEventDto).NotNull().SetValidator(new UpdateEventDtoValidator());
     }
 }

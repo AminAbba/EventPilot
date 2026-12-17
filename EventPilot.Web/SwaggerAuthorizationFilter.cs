@@ -10,8 +10,8 @@ public sealed class SwaggerAuthorizationFilter : IOperationFilter
     {
         var metadata = context.ApiDescription.ActionDescriptor.EndpointMetadata;
         if (metadata.OfType<IAllowAnonymous>().Any() || !metadata.OfType<IAuthorizeData>().Any()) return;
-        if (metadata.OfType<IAuthorizeData>().Any(x => x.Policy == Auth.AuthorizationPolicies.CanManageEvents))
-            operation.Description = (operation.Description + " Requires the Organizer role. Existing-event operations also require ownership.").Trim();
+        if (context.ApiDescription.RelativePath?.StartsWith("api/workspaces/{workspaceId}", StringComparison.OrdinalIgnoreCase) == true)
+            operation.Description = (operation.Description + " Requires membership of the workspace (404 otherwise); some operations need a higher workspace role (403 otherwise).").Trim();
         operation.Security = [new OpenApiSecurityRequirement {
             [new OpenApiSecurityScheme { Reference = new OpenApiReference { Type = ReferenceType.SecurityScheme, Id = "Bearer" } }] = []
         }];

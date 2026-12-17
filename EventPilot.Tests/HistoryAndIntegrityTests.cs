@@ -22,7 +22,7 @@ public sealed partial class SqlIntegrationTests
         var id = await Event(3); var other = await Event();
         await Register(id, 2); await Register(other, 2); await Register(id, 3);
         await using (var db = new EventPilotDbContext(options))
-            await new EventRepository(db, new EfUnitOfWork(db)).DeleteEvent(id, 1, default);
+            await new EventRepository(db, new EfUnitOfWork(db)).DeleteEventAsync(Workspace1, id, default);
         await using var api = Api();
         using var user = Client(api, 2); using var another = Client(api, 3); using var anonymous = Client(api);
         await AssertError(await anonymous.GetAsync("/api/users/me/registrations"), HttpStatusCode.Unauthorized);
@@ -44,7 +44,7 @@ public sealed partial class SqlIntegrationTests
         await using var db = new EventPilotDbContext(options);
         var dto = UpdatedEvent(); dto.Status = EventStatus.Cancelled;
         dto.RowVersion = await db.Events.Where(x => x.Id == id).Select(x => x.RowVersion).SingleAsync();
-        await new EventRepository(db, new EfUnitOfWork(db)).UpdateAsync(id, 1, dto, default);
+        await new EventRepository(db, new EfUnitOfWork(db)).UpdateAsync(Workspace1, id, WorkspaceRole.Organizer, dto, default);
         Assert.All(await db.Registrations.Where(x => x.EventId == id).ToListAsync(), x => Assert.Equal(RegistrationStatus.Cancelled, x.Status));
         await Assert.ThrowsAsync<BusinessRuleException>(() => Register(id, 4));
     }
@@ -61,7 +61,7 @@ public sealed partial class SqlIntegrationTests
     }
 
     [Theory]
-    [InlineData("capacity")] [InlineData("price")] [InlineData("dates")] [InlineData("owner")]
+    [InlineData("capacity")] [InlineData("price")] [InlineData("dates")] [InlineData("owner")] [InlineData("workspace")]
     public async Task Database_rejects_invalid_event_data_even_without_application_validation(string field)
     {
         var id = await Event();
@@ -73,6 +73,7 @@ public sealed partial class SqlIntegrationTests
             case "price": ev.Price = -1; break;
             case "dates": ev.EndAt = ev.StartAt; break;
             case "owner": ev.OrganizerUserId = 999999; break;
+            case "workspace": ev.WorkspaceId = Guid.NewGuid(); break;
         }
         await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
     }

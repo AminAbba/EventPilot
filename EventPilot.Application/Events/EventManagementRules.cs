@@ -2,6 +2,7 @@ using EventPilot.Application.Common.Exceptions;
 using EventPilot.Application.Events.Dtos;
 using EventPilot.Application.Events.Dtos.Validators;
 using EventPilot.Application.Registrations.Common.Exceptions;
+using EventPilot.Application.Workspaces;
 using EventPilot.Domain.Entities;
 using FluentValidation;
 
@@ -9,18 +10,16 @@ namespace EventPilot.Application.Events;
 
 public static class EventManagementRules
 {
-    public static void EnsureOwner(Event ev, int? userId)
+    // Owners, Admins and Organizers manage every event of their workspace; Viewers only read.
+    public static void EnsureCanManage(WorkspaceRole callerRole)
     {
-        if (userId is null || userId <= 0)
-            throw new UnauthorizedAccessException("Authentication required.");
-
-        if (ev.OrganizerUserId != userId)
-            throw new ForbiddenException("You may only manage your own events.");
+        if (!WorkspaceAccess.CanManageEvents(callerRole))
+            throw new ForbiddenException("Your workspace role does not allow managing events.");
     }
 
-    public static void ApplyUpdate(Event ev, UpdateEventDto dto, int confirmedCount, int? userId)
+    public static void ApplyUpdate(Event ev, UpdateEventDto dto, int confirmedCount, WorkspaceRole callerRole)
     {
-        EnsureOwner(ev, userId);
+        EnsureCanManage(callerRole);
         new UpdateEventDtoValidator().ValidateAndThrow(dto);
         if (!ev.RowVersion.SequenceEqual(dto.RowVersion))
             throw new BusinessRuleException("Event was modified by another request. Reload and retry.");

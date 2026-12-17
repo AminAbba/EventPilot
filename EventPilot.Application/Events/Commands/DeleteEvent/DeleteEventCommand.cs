@@ -1,9 +1,5 @@
-﻿using MediatR;
-using System;
-using System.Collections.Generic;
-using System.Text;
+using MediatR;
 
-namespace EventPilot.Application.Events.Commands.DeleteEvent
-{
-    public sealed record DeleteEventCommand(Guid id) : IRequest;
-}
+namespace EventPilot.Application.Events.Commands.DeleteEvent;
+
+public sealed record DeleteEventCommand(Guid WorkspaceId, Guid EventId) : IRequest;

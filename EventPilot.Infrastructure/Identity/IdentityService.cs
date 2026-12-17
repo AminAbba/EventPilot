@@ -76,20 +76,6 @@ public sealed class IdentityService(
         logger.LogInformation("All sessions revoked for user {UserId}", user.Id);
     }
 
-    public async Task<bool> BecomeOrganizerAsync(int userId, CancellationToken ct)
-    {
-        var user = await RequiredUser(userId, ct);
-        await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        if (await users.IsInRoleAsync(user, AppRoles.Organizer))
-            return false;
-        EnsureSucceeded(await users.AddToRoleAsync(user, AppRoles.Organizer));
-        // Save the role change and session revocation together.
-        EnsureSucceeded(await users.UpdateSecurityStampAsync(user));
-        await transaction.CommitAsync(ct);
-        logger.LogInformation("Organizer role granted and previous sessions revoked for user {UserId}", user.Id);
-        return true;
-    }
-
     public async Task SendPasswordResetLinkAsync(string email, string resetLinkBase, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -200,8 +186,10 @@ public sealed class IdentityService(
     private const int MaxDeletionAttempts = 3;
 
     // One transaction: mark the account deleted and revoke its sessions, free its seats in upcoming
-    // events, and cancel the events it organizes that have not ended (which removes them from public
-    // discovery and cancels their attendees). Past registrations and ended events stay as history.
+    // events, and delete the workspaces it owns alone, cancelling their events that have not ended
+    // (which removes them from public discovery and cancels their attendees). Its memberships of other
+    // workspaces are removed. Past registrations and ended events stay as history. An account that owns
+    // a workspace with other members cannot be deleted until it transfers ownership.
     private async Task<AccountDeletionResult> SoftDeleteAsync(int userId, CancellationToken ct)
     {
         var now = DateTime.UtcNow;
@@ -217,35 +205,43 @@ public sealed class IdentityService(
         if (marked != 1)
             throw new UnauthorizedAccessException("Account is no longer available.");
 
-        var organized = await db.Events
-            .Where(x => x.OrganizerUserId == userId && x.Status != EventStatus.Cancelled && x.EndAt > now)
-            .Select(x => x.Id).ToListAsync(ct);
+        var owned = await db.WorkspaceMembers
+            .Where(x => x.UserId == userId && x.Role == WorkspaceRole.Owner && !x.Workspace.IsDeleted)
+            .Select(x => x.WorkspaceId).ToListAsync(ct);
+        foreach (var workspaceId in owned.Order())
+        {
+            // Writing the workspace row serializes this with invitation acceptance, so nobody joins
+            // between the member check and the deletion.
+            await db.Workspaces.Where(x => x.Id == workspaceId)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.IsDeleted, true).SetProperty(x => x.DeletedAt, now), ct);
+            if (await db.WorkspaceMembers.AnyAsync(x => x.WorkspaceId == workspaceId && x.UserId != userId, ct))
+                throw new BusinessRuleException(
+                    "You own a workspace that has other members. Transfer its ownership before deleting your account.");
+            await db.WorkspaceInvitations
+                .Where(x => x.WorkspaceId == workspaceId && x.AcceptedAt == null && x.RevokedAt == null)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.RevokedAt, now), ct);
+        }
+        await db.WorkspaceMembers.Where(x => x.UserId == userId && x.Role != WorkspaceRole.Owner).ExecuteDeleteAsync(ct);
+
+        var eventsCancelled = await EventCancellation.CancelUnendedEventsAsync(db, owned, now, ct);
         var attending = await db.Registrations
             .Where(x => x.UserId == userId && x.Status == RegistrationStatus.Confirmed
                 && !x.Event.IsDeleted && x.Event.StartAt > now)
             .Select(x => x.EventId).ToListAsync(ct);
 
-        int registrationsCancelled = 0, eventsCancelled = 0;
+        int registrationsCancelled = 0;
         // A stable order keeps concurrent account deletions from deadlocking each other.
-        foreach (var eventId in organized.Union(attending).Order())
+        foreach (var eventId in attending.Order())
         {
-            var cancelEvent = organized.Contains(eventId);
             // Like every seat change, take the event row lock first. The write also advances the
             // rowversion, so versioned cache entries for this event stop being served.
-            var locked = cancelEvent
-                ? await db.Events.Where(x => x.Id == eventId)
-                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, EventStatus.Cancelled), ct)
-                : await db.Events.Where(x => x.Id == eventId)
-                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.Capacity, x => x.Capacity), ct);
+            var locked = await db.Events.Where(x => x.Id == eventId)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.Capacity, x => x.Capacity), ct);
             if (locked != 1)
                 continue; // Deleted concurrently; deleting an event already cancels its registrations.
-
-            var cancelled = await db.Registrations
-                .Where(x => x.EventId == eventId && x.Status != RegistrationStatus.Cancelled
-                    && (cancelEvent || x.UserId == userId))
+            registrationsCancelled += await db.Registrations
+                .Where(x => x.EventId == eventId && x.UserId == userId && x.Status != RegistrationStatus.Cancelled)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, RegistrationStatus.Cancelled), ct);
-            if (cancelEvent) eventsCancelled++;
-            else registrationsCancelled += cancelled;
         }
 
         await transaction.CommitAsync(ct);

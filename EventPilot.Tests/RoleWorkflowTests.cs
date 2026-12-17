@@ -4,8 +4,8 @@ using System.Text.Json;
 using EventPilot.Application.Abstractions.Auth;
 using EventPilot.Application.Common.Models;
 using EventPilot.Application.Events.Dtos;
-using EventPilot.Application.Users.Commands.BecomeOrganizer;
 using EventPilot.Application.Users.Dtos;
+using EventPilot.Application.Workspaces;
 using EventPilot.Domain.Entities;
 using EventPilot.Infrastructure.Identity;
 using EventPilot.Infrastructure.Persistence;
@@ -37,22 +37,28 @@ public sealed partial class SqlIntegrationTests
         Authorize(client, (await LoginAccount(client)).AccessToken!);
         var me = (await client.GetFromJsonAsync<ApiResult<MeDto>>("/api/users/me"))!.Data!;
         Assert.Equal([AppRoles.User], me.Roles);
-        await AssertError(await client.GetAsync("/api/events/mine"), HttpStatusCode.Forbidden);
+        // Signup grants no management rights anywhere: workspaces are reached only by membership.
+        await AssertError(await client.GetAsync($"/api/workspaces/{Workspace1}/events"), HttpStatusCode.NotFound);
+        Assert.Empty((await client.GetFromJsonAsync<ApiResult<List<WorkspaceDto>>>("/api/workspaces"))!.Data!);
     }
 
     [Fact]
-    public async Task User_role_cannot_manage_events_but_can_register_and_cancel()
+    public async Task Non_members_cannot_manage_events_but_can_register_and_cancel()
     {
         var id = await Event(2);
         await using var api = Api();
         using var attendee = Client(api, 3);
         using var anonymous = Client(api);
-        await AssertError(await anonymous.PostAsync("/api/users/me/organizer", null), HttpStatusCode.Unauthorized);
-        await AssertError(await attendee.PostAsJsonAsync("/api/events", new { }), HttpStatusCode.Forbidden);
-        await AssertError(await attendee.PutAsJsonAsync("/api/events", new { }), HttpStatusCode.Forbidden);
-        await AssertError(await attendee.DeleteAsync($"/api/events/{id}"), HttpStatusCode.Forbidden);
-        await AssertError(await attendee.GetAsync("/api/events/mine"), HttpStatusCode.Forbidden);
-        await AssertError(await attendee.GetAsync($"/api/events/{id}/registrations"), HttpStatusCode.Forbidden);
+        var events = $"/api/workspaces/{Workspace1}/events";
+        await AssertError(await anonymous.GetAsync(events), HttpStatusCode.Unauthorized);
+        var update = UpdatedEvent(); update.RowVersion = [1, 2, 3, 4, 5, 6, 7, 8];
+        await AssertError(await attendee.PostAsJsonAsync(events, ValidNewEvent()), HttpStatusCode.NotFound);
+        await AssertError(await attendee.PutAsJsonAsync($"{events}/{id}", update), HttpStatusCode.NotFound);
+        await AssertError(await attendee.DeleteAsync($"{events}/{id}"), HttpStatusCode.NotFound);
+        await AssertError(await attendee.GetAsync(events), HttpStatusCode.NotFound);
+        await AssertError(await attendee.GetAsync($"{events}/{id}/registrations"), HttpStatusCode.NotFound);
+        // The retired self-service Organizer enrollment is gone.
+        await AssertError(await attendee.PostAsync("/api/users/me/organizer", null), HttpStatusCode.NotFound);
         Assert.Equal(HttpStatusCode.OK, (await anonymous.GetAsync("/api/events")).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await attendee.PostAsync($"/api/events/{id}/registrations", null)).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await attendee.GetAsync("/api/users/me/registrations")).StatusCode);
@@ -60,80 +66,20 @@ public sealed partial class SqlIntegrationTests
     }
 
     [Fact]
-    public async Task Organizer_enrollment_is_self_only_revokes_all_sessions_and_retains_ownership_checks()
-    {
-        var foreignId = await Event();
-        await using var api = AccountApi(new CapturedMail());
-        using var client = Client(api);
-        using var secondDevice = Client(api);
-        await RegisterAccount(client);
-        Authorize(client, (await LoginAccount(client)).AccessToken!);
-        Authorize(secondDevice, (await LoginAccount(secondDevice)).AccessToken!);
-        var enrolled = await client.PostAsJsonAsync("/api/users/me/organizer", new { userId = 3, role = "Admin" });
-        Assert.Equal(HttpStatusCode.OK, enrolled.StatusCode);
-        var result = (await enrolled.Content.ReadFromJsonAsync<ApiResult<OrganizerEnrollmentResult>>())!.Data!;
-        Assert.True(result.RoleChanged); Assert.True(result.RequiresLogin);
-        await AssertError(await client.GetAsync("/api/users/me"), HttpStatusCode.Unauthorized);
-        await AssertError(await secondDevice.GetAsync("/api/users/me"), HttpStatusCode.Unauthorized);
-        Authorize(client, (await LoginAccount(client)).AccessToken!);
-        var me = (await client.GetFromJsonAsync<ApiResult<MeDto>>("/api/users/me"))!.Data!;
-        Assert.Equal(new[] { AppRoles.Organizer, AppRoles.User }, me.Roles.Order());
-        var repeated = (await (await client.PostAsync("/api/users/me/organizer", null))
-            .Content.ReadFromJsonAsync<ApiResult<OrganizerEnrollmentResult>>())!.Data!;
-        Assert.False(repeated.RoleChanged); Assert.False(repeated.RequiresLogin);
-        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/users/me")).StatusCode);
-        var created = await client.PostAsJsonAsync("/api/events", new { ev = new CreateEventDto
-        {
-            Title = "My event", Description = "Test", Location = "Paris", Capacity = 5,
-            StartAt = DateTime.UtcNow.AddDays(2), EndAt = DateTime.UtcNow.AddDays(3), Status = EventStatus.Published
-        } });
-        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
-        var ownedId = (await created.Content.ReadFromJsonAsync<ApiResult<Guid>>())!.Data;
-        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync($"/api/events/{ownedId}/registrations")).StatusCode);
-        Assert.Contains(ownedId.ToString(), await client.GetStringAsync("/api/events/mine"));
-        await AssertError(await client.DeleteAsync($"/api/events/{foreignId}"), HttpStatusCode.Forbidden);
-        await AssertError(await client.GetAsync($"/api/events/{foreignId}/registrations"), HttpStatusCode.Forbidden);
-        var foreign = (await client.GetFromJsonAsync<ApiResult<EventDto>>($"/api/events/{foreignId}"))!.Data!;
-        var update = UpdatedEvent(); update.RowVersion = foreign.RowVersion;
-        await AssertError(await client.PutAsJsonAsync("/api/events", new { eventId = foreignId, updateEventDto = update }), HttpStatusCode.Forbidden);
-        using var untouched = Client(api, 3);
-        Assert.Equal([AppRoles.User], (await untouched.GetFromJsonAsync<ApiResult<MeDto>>("/api/users/me"))!.Data!.Roles);
-    }
-
-    [Fact]
     public async Task Removing_an_identity_role_immediately_rejects_stale_jwt_claims()
     {
         await using var api = Api();
         using var client = Client(api, 1);
-        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/events/mine")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync($"/api/workspaces/{Workspace1}/events")).StatusCode);
         await using (var scope = api.Services.CreateAsyncScope())
         {
             var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
             var user = (await users.FindByIdAsync("1"))!;
             var stamp = user.SecurityStamp;
-            Assert.True((await users.RemoveFromRoleAsync(user, AppRoles.Organizer)).Succeeded);
+            Assert.True((await users.RemoveFromRoleAsync(user, AppRoles.User)).Succeeded);
             Assert.Equal(stamp, user.SecurityStamp); // The security stamp is unchanged.
         }
-        await AssertError(await client.GetAsync("/api/events/mine"), HttpStatusCode.Unauthorized);
-    }
-
-    [Fact]
-    public async Task Concurrent_organizer_enrollment_never_duplicates_membership_or_leaves_old_tokens_active()
-    {
-        await using var api = AccountApi(new CapturedMail());
-        using var client = Client(api);
-        await RegisterAccount(client);
-        var login = await LoginAccount(client);
-        Authorize(client, login.AccessToken!);
-        var responses = await Task.WhenAll(client.PostAsync("/api/users/me/organizer", null), client.PostAsync("/api/users/me/organizer", null));
-        Assert.Contains(responses, x => x.StatusCode == HttpStatusCode.OK);
-        Assert.All(responses, x => Assert.Contains(x.StatusCode, new[] { HttpStatusCode.OK, HttpStatusCode.Conflict, HttpStatusCode.Unauthorized }));
-        await AssertError(await client.GetAsync("/api/users/me"), HttpStatusCode.Unauthorized);
-        await using var db = new EventPilotDbContext(options);
-        var role = await db.Roles.SingleAsync(x => x.NormalizedName == "ORGANIZER");
-        Assert.Equal(1, await db.UserRoles.CountAsync(x => x.UserId == login.UserId && x.RoleId == role.Id));
-        Authorize(client, (await LoginAccount(client)).AccessToken!);
-        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/events/mine")).StatusCode);
+        await AssertError(await client.GetAsync($"/api/workspaces/{Workspace1}/events"), HttpStatusCode.Unauthorized);
     }
 
     [Fact]
@@ -173,10 +119,12 @@ public sealed partial class SqlIntegrationTests
             var owner = new ApplicationUser { Id = await InsertLegacyUserAsync(db, "owner", "Owner", "One") };
             var attendee = new ApplicationUser { Id = await InsertLegacyUserAsync(db, "attendee", "User", "Two") };
             db.UserRoles.Add(new IdentityUserRole<int> { UserId = attendee.Id, RoleId = existingRole.Id });
-            db.Events.Add(new Event { Id = Guid.NewGuid(), OrganizerUserId = owner.Id, Title = "Old", Description = "Old", Location = "Paris",
-                StartAt = DateTime.UtcNow.AddDays(-2), EndAt = DateTime.UtcNow.AddDays(-1), Capacity = 1, IsDeleted = true });
+            await InsertLegacyEventAsync(db, owner.Id, isDeleted: true);
             await db.SaveChangesAsync();
-            await db.Database.MigrateAsync(); db.ChangeTracker.Clear();
+            // This test covers the role migration itself; AddWorkspaces, which later retires the Organizer
+            // role, has its own migration test.
+            var migrator = db.GetService<IMigrator>();
+            await migrator.MigrateAsync(RolesMigration); db.ChangeTracker.Clear();
             var userRole = await db.Roles.SingleAsync(x => x.NormalizedName == "USER");
             var organizerRole = await db.Roles.SingleAsync(x => x.NormalizedName == "ORGANIZER");
             Assert.NotEqual(existingRole.Id, userRole.Id);
@@ -184,16 +132,36 @@ public sealed partial class SqlIntegrationTests
             Assert.True(await db.UserRoles.AnyAsync(x => x.RoleId == organizerRole.Id && x.UserId == owner.Id));
             Assert.False(await db.UserRoles.AnyAsync(x => x.RoleId == organizerRole.Id && x.UserId == attendee.Id));
             Assert.True(await db.UserRoles.AnyAsync(x => x.RoleId == existingRole.Id && x.UserId == attendee.Id));
-            var stamp = (await db.Users.SingleAsync(x => x.Id == owner.Id)).SecurityStamp;
+            var stamp = await SecurityStampAsync(db, owner.Id);
             Assert.NotEqual("before", stamp);
-            await db.Database.MigrateAsync(); db.ChangeTracker.Clear();
-            Assert.Equal(stamp, (await db.Users.SingleAsync(x => x.Id == owner.Id)).SecurityStamp);
+            await migrator.MigrateAsync(RolesMigration); db.ChangeTracker.Clear();
+            Assert.Equal(stamp, await SecurityStampAsync(db, owner.Id));
         }
         finally
         {
             Assert.Equal(databaseName + "_roles", db.Database.GetDbConnection().Database);
             await db.Database.EnsureDeletedAsync();
         }
+    }
+
+    // Raw SQL: the current ApplicationUser model has columns that older schemas lack.
+    private static async Task<string> SecurityStampAsync(EventPilotDbContext db, int userId) =>
+        (await db.Database.SqlQuery<string>($"SELECT [SecurityStamp] AS [Value] FROM [AspNetUsers] WHERE [Id] = {userId}").ToListAsync()).Single();
+
+    private const string RolesMigration = "20260920165357_AddUserAndOrganizerRoles";
+
+    // Matches the Events schema before AddWorkspaces (no WorkspaceId column).
+    private static async Task<Guid> InsertLegacyEventAsync(EventPilotDbContext db, int organizerId, bool isDeleted = false,
+        int daysFromNow = -2)
+    {
+        var id = Guid.NewGuid();
+        var start = DateTime.UtcNow.AddDays(daysFromNow);
+        await db.Database.ExecuteSqlAsync($"""
+            INSERT INTO Events (Id, OrganizerUserId, Title, Description, Location, StartAt, EndAt, Capacity, Price,
+                Status, Category, IsDeleted, CreatedAt)
+            VALUES ({id}, {organizerId}, {"Old"}, {"Old"}, {"Paris"}, {start}, {start.AddDays(1)}, 1, 0, 1, 0, {isDeleted}, {DateTime.UtcNow})
+            """);
+        return id;
     }
 
     private static async Task<int> InsertLegacyUserAsync(EventPilotDbContext db, string userName, string firstName, string lastName)

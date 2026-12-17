@@ -6,6 +6,7 @@ public sealed class ListEventRegistrationsQueryValidator : AbstractValidator<Lis
 {
     public ListEventRegistrationsQueryValidator()
     {
+        RuleFor(x => x.WorkspaceId).NotEmpty();
         RuleFor(x => x.EventId).NotEmpty();
         RuleFor(x => x.PageNumber).GreaterThan(0);
         RuleFor(x => x.PageSize).InclusiveBetween(1, 100);

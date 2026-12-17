@@ -5,6 +5,7 @@ namespace EventPilot.Application.Events.Dtos
     public sealed class EventDto
     {
         public Guid Id { get; set; }
+        public Guid WorkspaceId { get; init; }
         public DateTime CreatedAt { get; init; }
         public byte[] RowVersion { get; init; } = [];
         public string Title { get; init; } = "";

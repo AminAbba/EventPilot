@@ -41,12 +41,23 @@ public static class DemoDataSeeder
             var result = await userManager.CreateAsync(user, Password);
             if (!result.Succeeded)
                 throw new InvalidOperationException($"Could not create {email}: {string.Join("; ", result.Errors.Select(e => e.Description))}");
-            var roles = await userManager.AddToRolesAsync(user, i < 10
-                ? [AppRoles.User, AppRoles.Organizer] : [AppRoles.User]);
+            var roles = await userManager.AddToRoleAsync(user, AppRoles.User);
             if (!roles.Succeeded)
                 throw new InvalidOperationException("Could not assign demo account roles.");
             users.Add(user);
         }
+
+        // Each organizer owns a workspace; the first one also has a teammate of every other role.
+        var workspaces = users.Take(10).Select(owner =>
+        {
+            var workspace = new Workspace { Id = Guid.NewGuid(), Name = $"{owner.FirstName}'s workspace" };
+            workspace.Members.Add(new WorkspaceMember { UserId = owner.Id, Role = WorkspaceRole.Owner });
+            return workspace;
+        }).ToList();
+        workspaces[0].Members.Add(new WorkspaceMember { UserId = users[1].Id, Role = WorkspaceRole.Admin });
+        workspaces[0].Members.Add(new WorkspaceMember { UserId = users[2].Id, Role = WorkspaceRole.Organizer });
+        workspaces[0].Members.Add(new WorkspaceMember { UserId = users[10].Id, Role = WorkspaceRole.Viewer });
+        db.Workspaces.AddRange(workspaces);
 
         string[] topics = ["Web Development", "Startup Ideas", "Local Art", "Travel Planning", "Team Leadership", "Small Business", "Engineering", "Community Giving", "Cultural Traditions", "Health Education", "Personal Finance", "Personal Growth", "Learning Together", "Running Club", "Game Night", "World History", "Science Discovery", "Community Meetup"];
         string[] formats = ["Workshop", "Meetup", "Introduction", "Discussion", "Masterclass"];
@@ -69,7 +80,8 @@ public static class DemoDataSeeder
                 Price = i % 3 == 0 ? 0 : 10 + i % 10 * 5,
                 Status = EventStatus.Published,
                 Category = (EventCategory)category,
-                OrganizerUserId = users[i % 10].Id
+                OrganizerUserId = users[i % 10].Id,
+                WorkspaceId = workspaces[i % 10].Id
             };
 
             // Wrap around without repeating attendees in an event.
@@ -93,6 +105,6 @@ public static class DemoDataSeeder
 
         await db.SaveChangesAsync();
         await transaction.CommitAsync();
-        Console.WriteLine($"Seeded 100 users, 250 events by 10 organizers, and {registrationCount} registrations across 90 attendees.");
+        Console.WriteLine($"Seeded 100 users, 10 workspaces, 250 events, and {registrationCount} registrations across 90 attendees.");
     }
 }

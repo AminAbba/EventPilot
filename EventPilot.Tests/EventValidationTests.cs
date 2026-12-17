@@ -25,7 +25,7 @@ public sealed class EventValidationTests
     {
         Assert.False(new CreateEventDtoValidator().Validate(Create(status: (EventStatus)999)).IsValid);
         Assert.False(new CreateEventDtoValidator().Validate(Create(category: (EventCategory)999)).IsValid);
-        Assert.False(new CreateEventCommandValidator().Validate(new CreateEventCommand(null!)).IsValid);
+        Assert.False(new CreateEventCommandValidator().Validate(new CreateEventCommand(Guid.NewGuid(), null!)).IsValid);
         Assert.True(new CreateEventDtoValidator().Validate(Create()).IsValid);
     }
 
@@ -68,7 +68,7 @@ public sealed class EventValidationTests
     public void Updates_accept_optional_status_and_reject_missing_body()
     {
         Assert.True(new UpdateEventDtoValidator().Validate(ValidUpdate()).IsValid);
-        Assert.False(new UpdateEventCommandValidator().Validate(new UpdateEventCommand(null!, Guid.NewGuid())).IsValid);
+        Assert.False(new UpdateEventCommandValidator().Validate(new UpdateEventCommand(Guid.NewGuid(), Guid.NewGuid(), null!)).IsValid);
     }
 
     [Theory]

@@ -57,7 +57,7 @@ public sealed class UtcContractTests
         foreach (var price in new[] { decimal.MaxValue, 1.001m, -1 })
         {
             Assert.False(new ListEventQueryValidator().Validate(new ListEventQuery(Price: price)).IsValid);
-            Assert.False(new ListMyEventsQueryValidator().Validate(new ListMyEventsQuery(Price: price)).IsValid);
+            Assert.False(new ListWorkspaceEventsQueryValidator().Validate(new ListWorkspaceEventsQuery(Guid.NewGuid(), Price: price)).IsValid);
         }
         Assert.True(new ListEventQueryValidator().Validate(new ListEventQuery(Price: 9999999999999999.99m)).IsValid);
     }
@@ -75,9 +75,9 @@ public sealed partial class SqlIntegrationTests
         await using var api = Api();
         using var owner = Client(api, 1);
         var start = new DateTimeOffset(DateTime.UtcNow.AddDays(3)).ToOffset(TimeSpan.FromHours(3));
-        var body = new { ev = new { title = "UTC", description = "UTC", location = "Paris", capacity = 5,
-            status = 1, startAt = start.ToString("O"), endAt = start.AddHours(1).ToString("O") } };
-        var created = await owner.PostAsJsonAsync("/api/events", body);
+        var body = new { title = "UTC", description = "UTC", location = "Paris", capacity = 5,
+            status = 1, startAt = start.ToString("O"), endAt = start.AddHours(1).ToString("O") };
+        var created = await owner.PostAsJsonAsync($"/api/workspaces/{Workspace1}/events", body);
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
         var id = (await created.Content.ReadFromJsonAsync<ApiResult<Guid>>())!.Data;
         var detail = await owner.GetStringAsync($"/api/events/{id}");
@@ -87,9 +87,9 @@ public sealed partial class SqlIntegrationTests
         Assert.Equal(start.UtcDateTime, dto.StartAt);
         await using var db = new EventPilotDbContext(options);
         Assert.Equal(DateTimeKind.Utc, (await db.Events.SingleAsync(x => x.Id == id)).StartAt.Kind);
-        await AssertError(await owner.PostAsJsonAsync("/api/events", body with { ev = body.ev with { startAt = "2030-01-01T12:00:00" } }), HttpStatusCode.BadRequest);
+        await AssertError(await owner.PostAsJsonAsync($"/api/workspaces/{Workspace1}/events", body with { startAt = "2030-01-01T12:00:00" }), HttpStatusCode.BadRequest);
         await AssertError(await owner.GetAsync("/api/events?price=79228162514264337593543950335"), HttpStatusCode.BadRequest);
-        await AssertError(await owner.GetAsync("/api/events/mine?price=1.001"), HttpStatusCode.BadRequest);
+        await AssertError(await owner.GetAsync($"/api/workspaces/{Workspace1}/events?price=1.001"), HttpStatusCode.BadRequest);
     }
 
     [Fact]
@@ -111,7 +111,7 @@ public sealed partial class SqlIntegrationTests
         using var attendee = Client(api, 2);
         Assert.DoesNotContain(ended.ToString(), await owner.GetStringAsync("/api/events"));
         Assert.Contains(ongoing.ToString(), await owner.GetStringAsync("/api/events"));
-        Assert.Contains(ended.ToString(), await owner.GetStringAsync("/api/events/mine"));
+        Assert.Contains(ended.ToString(), await owner.GetStringAsync($"/api/workspaces/{Workspace1}/events"));
         Assert.Contains(ended.ToString(), await attendee.GetStringAsync("/api/users/me/registrations"));
         Assert.Equal(HttpStatusCode.OK, (await owner.GetAsync($"/api/events/{ended}")).StatusCode);
         await AssertError(await attendee.PostAsync($"/api/events/{ongoing}/registrations", null), HttpStatusCode.Conflict);
@@ -157,7 +157,7 @@ public sealed partial class SqlIntegrationTests
         Assert.Null(await Details());
         Assert.Empty((await List()).Items);
         await using (var db = new EventPilotDbContext(options))
-            await new EventRepository(db, new EfUnitOfWork(db), cache).DeleteEvent(id, 1, default);
+            await new EventRepository(db, new EfUnitOfWork(db), cache).DeleteEventAsync(Workspace1, id, default);
         Assert.Null(await Details(1));
     }
 

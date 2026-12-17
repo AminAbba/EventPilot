@@ -1,27 +1,18 @@
-﻿using EventPilot.Application.Abstractions.Auth;
+using EventPilot.Application.Abstractions.Auth;
 using EventPilot.Application.Events.Interfaces;
+using EventPilot.Application.Workspaces;
+using EventPilot.Domain.Entities;
 using MediatR;
-using System;
-using System.Collections.Generic;
-using System.Text;
 
-namespace EventPilot.Application.Events.Commands.UpdateEvent
+namespace EventPilot.Application.Events.Commands.UpdateEvent;
+
+public class UpdateEventCommandHandler(IEventRepository events, IWorkspaceRepository workspaces, ICurrentUser currentUser)
+    : IRequestHandler<UpdateEventCommand>
 {
-    public class UpdateEventCommandHandler : IRequestHandler<UpdateEventCommand>
+    public async Task Handle(UpdateEventCommand request, CancellationToken cancellationToken)
     {
-        private readonly IEventRepository _eventRepository;
-        private readonly ICurrentUser _currentuser;
-        public UpdateEventCommandHandler(IEventRepository eventRepository, ICurrentUser currentUser)
-        {
-            _eventRepository = eventRepository;
-            _currentuser = currentUser;
-        }
-        public async Task Handle(UpdateEventCommand request, CancellationToken cancellationToken)
-        {
-            if (!_currentuser.IsAuthenticated || _currentuser.UserId is not int userId || userId <= 0)
-                throw new UnauthorizedAccessException("Authentication required.");
-
-            await _eventRepository.UpdateAsync(request.eventId, userId, request.updateEventDto, cancellationToken);
-        }
+        var userId = currentUser.RequireUserId();
+        var role = await WorkspaceAccess.RequireAsync(workspaces, request.WorkspaceId, userId, WorkspaceRole.Organizer, cancellationToken);
+        await events.UpdateAsync(request.WorkspaceId, request.EventId, role, request.updateEventDto, cancellationToken);
     }
 }

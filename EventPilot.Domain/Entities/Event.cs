@@ -15,6 +15,9 @@
         public EventStatus Status { get; set; }
         public EventCategory Category { get; set; }
         public byte[] RowVersion { get; set; } = default!;
+        // The workspace that owns and manages the event.
+        public Guid WorkspaceId { get; set; }
+        // The account that created the event; kept for history. Management rights come from the workspace role.
         public int OrganizerUserId { get; set; }
         public bool IsDeleted { get; set; } = false;
         public DateTime? DeletedAt { get; set; }

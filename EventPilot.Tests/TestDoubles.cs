@@ -31,7 +31,6 @@ internal sealed class TestIdentityService(int userId) : IIdentityService
     public Task<int> CreateUserAsync(string email, string password, string firstName, string lastName,
         string? avatarUrl, CancellationToken ct) => throw new NotSupportedException();
     public Task LogoutAsync(int userId, CancellationToken ct) => throw new NotSupportedException();
-    public Task<bool> BecomeOrganizerAsync(int userId, CancellationToken ct) => throw new NotSupportedException();
     public Task<LoginResult> LoginAsync(string username, string password, CancellationToken ct) => throw new NotSupportedException();
     public Task SendPasswordResetLinkAsync(string email, string resetLinkBase, CancellationToken ct) => throw new NotSupportedException();
     public Task ResetPasswordAsync(string email, string token, string newPassword, CancellationToken ct) => throw new NotSupportedException();
@@ -48,11 +47,10 @@ internal sealed class FailingEventRepository : IEventRepository
     public Task<Event?> GetByIdAsync(Guid id, CancellationToken ct) => throw new NotSupportedException();
     public Task<EventDto?> GetDetailsAsync(Guid id, int? viewerId, CancellationToken ct) => throw new NotSupportedException();
     public Task<bool> ExistsAsync(Guid id, CancellationToken ct) => throw new NotSupportedException();
-    public Task<Guid> CreateEventAsync(Event ev, int currentUserId, CancellationToken ct) => throw new NotSupportedException();
-    public Task<PagedResult<EventDto>> GetByOrganizerUserId(ListEventQuery query, int? organizerId, CancellationToken ct) => throw new NotSupportedException();
-    public Task DeleteEvent(Guid eventId, int? userId, CancellationToken ct) => throw new NotSupportedException();
-    public Task UpdateAsync(Guid eventId, int? userId, UpdateEventDto dto, CancellationToken ct) => throw new NotSupportedException();
-    public Task<int> GetOrganizerIdByEventId(Guid eventId, CancellationToken ct) => throw new NotSupportedException();
+    public Task<Guid> CreateEventAsync(Event ev, CancellationToken ct) => throw new NotSupportedException();
+    public Task<PagedResult<EventDto>> ListByWorkspaceAsync(Guid workspaceId, ListEventQuery query, CancellationToken ct) => throw new NotSupportedException();
+    public Task DeleteEventAsync(Guid workspaceId, Guid eventId, CancellationToken ct) => throw new NotSupportedException();
+    public Task UpdateAsync(Guid workspaceId, Guid eventId, WorkspaceRole callerRole, UpdateEventDto dto, CancellationToken ct) => throw new NotSupportedException();
 }
 
 internal sealed class FailingDbContextFactory : IDbContextFactory<EventPilotDbContext>

@@ -1,13 +1,10 @@
-﻿using EventPilot.Application.Common.Models;
+using EventPilot.Application.Common.Models;
 using EventPilot.Application.Registrations.Commands.CreateRegistration;
 using EventPilot.Application.Registrations.Commands.CancelRegistration;
 using EventPilot.Application.Registrations.Dtos;
-using EventPilot.Application.Registrations.Queries.ListEventRegistrations;
 using MediatR;
-using EventPilot.Application.Abstractions.Models;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using EventPilot.Web.Auth;
 
 namespace EventPilot.Web.Controllers;
 
@@ -40,17 +37,5 @@ public sealed class RegistrationsController : ControllerBase
     {
         var result = await _mediator.Send(new CancelRegistrationCommand(eventId), ct);
         return Ok(ApiResult<RegistrationResponse>.Success(result, "Registration cancelled."));
-    }
-
-    [Authorize(Policy = AuthorizationPolicies.CanManageEvents)]
-    [HttpGet()]
-    [ProducesResponseType(typeof(ApiResult<PagedResult<ListEventRegistrationsDto>>), StatusCodes.Status200OK)]
-    public async Task<IActionResult> ListForEvent([FromRoute] Guid eventId, CancellationToken ct,
-        [FromQuery] int pageNumber = 1, [FromQuery] int pageSize = 20)
-    {
-        var result = await _mediator.Send(
-            new ListEventRegistrationsQuery(eventId, pageNumber, pageSize), ct);
-
-        return Ok(ApiResult<PagedResult<ListEventRegistrationsDto>>.Success(result));
     }
 }

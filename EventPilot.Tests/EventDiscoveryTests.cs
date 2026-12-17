@@ -3,6 +3,7 @@ using EventPilot.Domain.Entities;
 using EventPilot.Infrastructure.Persistance;
 using EventPilot.Infrastructure.Persistance.Repositories;
 using EventPilot.Infrastructure.Persistence;
+using EventPilot.Application.Registrations.Common.Exceptions;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
 
@@ -32,16 +33,22 @@ public sealed partial class SqlIntegrationTests
     }
 
     [Fact]
-    public async Task Discovery_mine_includes_own_drafts_and_cancelled_events_but_never_other_organizers()
+    public async Task Workspace_listing_includes_its_drafts_and_cancelled_events_but_never_other_workspaces()
     {
         var ids = await SeedDiscoveryEvents();
+        await AddMember(Workspace1, 3, WorkspaceRole.Viewer);
         await using var db = new EventPilotDbContext(options);
         var repository = new EventRepository(db, new EfUnitOfWork(db));
-        var first = await new ListMyEventsQueryHandler(repository, Current(1)).Handle(new(), default);
+        var workspaces = new WorkspaceRepository(db);
+        ListWorkspaceEventsQueryHandler Handler(int user) => new(repository, workspaces, Current(user));
+        var first = await Handler(1).Handle(new(Workspace1), default);
         Assert.Equal(new[] { ids[0], ids[2], ids[3] }.Order(), first.Items.Select(x => x.Id).Order());
-        var second = await new ListMyEventsQueryHandler(repository, Current(2)).Handle(new(), default);
+        // Every member sees the same list, whatever their role and whoever created the events.
+        Assert.Equal(first.Items.Select(x => x.Id), (await Handler(3).Handle(new(Workspace1), default)).Items.Select(x => x.Id));
+        var second = await Handler(2).Handle(new(Workspace2), default);
         Assert.Equal(ids[1], Assert.Single(second.Items).Id);
-        Assert.Empty((await new ListMyEventsQueryHandler(repository, Current(12)).Handle(new(), default)).Items);
+        await Assert.ThrowsAsync<NotFoundException>(() => Handler(2).Handle(new(Workspace1), default));
+        await Assert.ThrowsAsync<NotFoundException>(() => Handler(12).Handle(new(Workspace1), default));
     }
 
     [Fact]
@@ -77,6 +84,7 @@ public sealed partial class SqlIntegrationTests
             ev.Location = "Paris";
             ev.Category = EventCategory.Business;
             ev.OrganizerUserId = i == 1 ? 2 : 1;
+            ev.WorkspaceId = i == 1 ? Workspace2 : Workspace1;
             ev.Status = i == 2 ? EventStatus.Draft : i == 3 ? EventStatus.Cancelled : EventStatus.Published;
             ev.IsDeleted = i == 4;
         }

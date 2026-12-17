@@ -11,13 +11,13 @@ EventPilot enables users to discover events, organize their own events, register
 The primary workflow is:
 
 1. Create an account and log in.
-2. Enroll as an organizer, log in again, then create a published event or a draft to publish later.
+2. Create a workspace (becoming its Owner), then create a published event or a draft to publish later in it. Invite teammates by email as Admin, Organizer or Viewer.
 3. Discover the event and retrieve its details.
 4. Register as the authenticated attendee.
-5. Inspect the registration in attendee history and the organizer's attendee list.
+5. Inspect the registration in attendee history and the workspace's attendee list.
 6. Cancel the registration to release the seat, if desired.
 
-New accounts receive the User role. Any authenticated user may opt into the Organizer role through the self-service enrollment endpoint. Organizer operations require that role as well as ownership of the event being managed. No Admin role or administrative moderation workflow is introduced in this MVP.
+New accounts receive the User role. Events belong to multi-tenant **workspaces**: any authenticated user may create one and becomes its Owner, and members hold one of the workspace roles Owner, Admin, Organizer or Viewer (section 6.1). A user can belong to several workspaces. No platform-wide administration or moderation workflow is introduced in this MVP.
 
 Included capabilities are account registration, login/logout, password recovery, JWT authentication, profile updates, event management, discovery, pagination, ownership checks, registration history, capacity protection, validation, consistent API errors, structured logging, tracing, metrics, health checks, and automated tests.
 
@@ -63,13 +63,17 @@ Passwords are never stored in plaintext. The minimum policy is eight characters 
 
 ### 3.2 Event
 
-An event contains an ID, title, description, location, start/end timestamps, capacity, price, category, publication status, organizer ID, creation timestamp, deletion metadata, and a SQL Server `rowversion`.
+An event contains an ID, its workspace ID, title, description, location, start/end timestamps, capacity, price, category, publication status, the creating account's ID (`OrganizerUserId`, history only), creation timestamp, deletion metadata, and a SQL Server `rowversion`.
 
-Database constraints enforce positive capacity, nonnegative price, end after start, valid status/category ranges, organizer existence, and configured string/decimal limits. `Price` is `decimal(18,2)`. The database relationship prevents removal of an organizer account while its events reference it.
+Database constraints enforce positive capacity, nonnegative price, end after start, valid status/category ranges, workspace and creator existence, and configured string/decimal limits. `Price` is `decimal(18,2)`. The database relationship prevents removal of an organizer account while its events reference it.
 
 An EF global query filter excludes soft-deleted events from normal queries. Deletion sets `IsDeleted` and `DeletedAt`; it does not physically remove event history.
 
-### 3.3 Registration
+### 3.3 Workspace
+
+A workspace has an ID, name, creation timestamp and soft-deletion metadata. `WorkspaceMembers` holds one row per workspace and user with a role (Owner=0, Admin=1, Organizer=2, Viewer=3); a filtered unique index allows only one Owner per workspace. `WorkspaceInvitations` holds the invited email (and its normalized form), role (Admin, Organizer or Viewer), SHA-256 token hash, inviter, expiry, and acceptance/revocation metadata; a filtered unique index allows one pending invitation per email and workspace. Deleted workspaces are excluded explicitly in queries: their ended events stay public history.
+
+### 3.4 Registration
 
 A registration contains the event and user IDs, registration timestamp, status, and email/name snapshots. A unique index on `(EventId, UserId)` prevents multiple rows for the same attendee and event.
 
@@ -85,20 +89,21 @@ Capacity means the configured seat limit, not a mutable remaining-seat counter. 
 
 | Area | Rule |
 |---|---|
-| Creation | Authenticated organizer; title 1–100, description 1–1000, location 1–50 characters; future start; end after start; capacity above zero; valid enum values; nonnegative price with at most two decimal places |
-| Ownership | Only the owning organizer may update, delete, or list an event's attendees |
+| Creation | Owner, Admin or Organizer of the workspace in the URL; title 1–100, description 1–1000, location 1–50 characters; future start; end after start; capacity above zero; valid enum values; nonnegative price with at most two decimal places |
+| Workspace scope | Owners, Admins and Organizers of the event's workspace may update or delete any of its events; every member, Viewers included, may list its events and attendees. Non-members get 404, Viewers attempting changes get 403 |
 | Publication | Draft may become Published or Cancelled; Published may become Cancelled; Published cannot return to Draft; Cancelled cannot be reopened |
 | Publishing/rescheduling | Publishing or changing the start of a published event requires a future start |
 | Updates | Supply the current row version; capacity cannot fall below confirmed registrations |
 | Discovery | Public listing contains published, non-deleted events whose end time is still in the future |
 | Ongoing events | They remain discoverable until their end, but registration has already closed |
-| Details | Published, non-deleted events have public details, including ended events; drafts/cancelled events are visible only to the owner |
+| Details | Published, non-deleted events have public details, including ended events; drafts/cancelled events are visible only to members of the event's workspace |
 | Registration | Authenticated self-registration only; event must exist, be published, not deleted, not started, and have a free seat |
 | Duplicates | A second confirmed registration for the same user/event returns a conflict |
 | Attendee cancellation | Cancels only the caller's registration; repeating cancellation is harmless; no additional cancellation deadline is enforced |
 | Event cancellation/deletion | Cancels active registrations atomically while retaining history |
 | History | A user sees only their own registrations, including cancelled registrations and soft-deleted events |
-| Account deletion | Requires the current password. In one transaction: the account is soft-deleted and all its sessions revoked; its confirmed registrations in events that have not started are cancelled, freeing the seats; events it organizes that have not ended (draft, published, or ongoing) are cancelled together with their active registrations, which removes them from discovery and public details. Registrations for started events and ended events remain as history. Registrations racing the deletion are rejected |
+| Workspace deletion | Owner only. Soft-deletes the workspace, revokes its pending invitations, and cancels its events that have not ended with their registrations; members lose access (404) |
+| Account deletion | Requires the current password. In one transaction: the account is soft-deleted and all its sessions revoked; its confirmed registrations in events that have not started are cancelled, freeing the seats; workspaces it owns alone are deleted, and their events that have not ended (draft, published, or ongoing) are cancelled together with their active registrations, which removes them from discovery and public details; its memberships of other workspaces are removed, and events it created there stay with those workspaces. While it owns a workspace that has other members, deletion returns 409 until ownership is transferred. Registrations for started events and ended events remain as history. Registrations racing the deletion are rejected |
 
 Creation accepts any valid event status, with Draft as the default. Creating an already-cancelled event is supported but usually not useful. Category and date filtering are not implemented; the MVP supports title search and exact price filtering.
 
@@ -130,54 +135,43 @@ Registrations also advance the event version. An organizer editing while attende
 
 After acquiring the event write lock, the store reads registration state and the confirmed count, applies the business decision, and saves atomically. Concurrent version changes and SQL deadlock victim errors retry at most five times with short randomized backoff. Exhaustion returns a retryable 409. Other errors are not blindly retried.
 
-Organizer cancellation/deletion saves the event first and cancels its registrations in the same transaction. Account deletion writes the account row first, then locks each affected event (advancing its row version) before cancelling registrations; the seat store re-reads the account with a locking read after taking the event lock, so a registration racing a deletion waits and is then rejected. The rare deadlock between the two is retried on both sides. All registration mutations must continue through these coordinated paths. Direct SQL updates or new writers that bypass this protocol can break both capacity guarantees and version-based cache invalidation.
+Event cancellation/deletion by a workspace member saves the event first and cancels its registrations in the same transaction. Workspace deletion writes the workspace row first and then cancels its events the same way. Account deletion writes the account row first, then its solely owned workspace rows, then locks each affected event (advancing its row version) before cancelling registrations; the seat store re-reads the account with a locking read after taking the event lock, so a registration racing a deletion waits and is then rejected. The rare deadlock between the two is retried on both sides. All registration mutations must continue through these coordinated paths. Direct SQL updates or new writers that bypass this protocol can break both capacity guarantees and version-based cache invalidation.
 
 ## 6. Authentication and account workflows
 
 Successful login returns `data.accessToken`, `data.expiresAtUtc`, and `data.tokenType`. Supply the token using `Authorization: Bearer <token>`, or paste it into Swagger's Authorize dialog.
 
-Every authenticated request verifies the JWT signature, issuer, audience, expiry, account existence, lockout, security stamp, and current role membership against SQL Server. Authentication results, roles, and security stamps are not cached. Logout rotates the stamp and revokes sessions on all devices. Password reset and organizer enrollment also rotate the stamp. No refresh-token mechanism is included.
+Every authenticated request verifies the JWT signature, issuer, audience, expiry, account existence, lockout, security stamp, and current role membership against SQL Server. Authentication results, roles, and security stamps are not cached. Logout rotates the stamp and revokes sessions on all devices. Password reset also rotates the stamp. Workspace roles are read from SQL Server on each request and need no new token. No refresh-token mechanism is included.
 
 Forgot-password returns the same generic message for known/unknown addresses and delivery failure. Reset links point at the React app, `<Frontend:BaseUrl>/reset-password?email=...&token=...`, and contain a base64url-encoded Identity token with a one-hour lifetime. The frontend submits email, token, and new password to `POST /api/auth/reset-password`. Successful reset invalidates prior tokens and sessions. SMTP delivery is deferred from MVP verification; automated tests capture outgoing messages and exercise real Identity reset tokens without emailing users.
 
 Authentication limits are per IP, per application instance, per minute: login 10, registration 5, forgot/reset combined 5. Identity also applies a five-failure account lockout for five minutes. Configure trusted proxy forwarding before using these IP limits behind a reverse proxy. Distributed rate limiting is a future deployment requirement if multiple API replicas are introduced.
 
-### 6.1 Roles and authorization
+### 6.1 Roles, workspaces and authorization
 
-Roles use ASP.NET Core Identity's existing `AspNetRoles` and `AspNetUserRoles` tables. `AppRoles` contains the canonical role names; there is no separate role enum or profile role column.
+Identity roles use ASP.NET Core Identity's `AspNetRoles` and `AspNetUserRoles` tables. `AppRoles` contains the canonical names; today there is one, **User**, which every account receives at signup. Event management is authorized by **workspace roles** instead, stored in `WorkspaceMembers` (one row per user and workspace, one role each). The former global Organizer role and `POST /api/users/me/organizer` were retired by the `AddWorkspaces` migration. See [documentation.md](../documentation.md) for the full workspace and invitation contract.
 
-| Capability | Anonymous | User | User + Organizer |
-|---|---|---|---|
-| Discover public events and read published details | Yes | Yes | Yes |
-| Register/cancel own attendance and read own history | No | Yes | Yes |
-| Read/update own profile | No | Yes | Yes |
-| Opt into Organizer | No | Yes | Already enrolled; no change |
-| Create an event and list own events | No | No | Yes |
-| Edit/delete events and list attendees | No | No | Own events only |
-| Manage another organizer's events | No | No | No |
+| Capability | Anonymous | User (no membership) | Viewer | Organizer | Admin | Owner |
+|---|---|---|---|---|---|---|
+| Discover public events and read published details | Yes | Yes | Yes | Yes | Yes | Yes |
+| Register/cancel own attendance, read own history and profile | No | Yes | Yes | Yes | Yes | Yes |
+| Create a new workspace (becoming its Owner) | No | Yes | Yes | Yes | Yes | Yes |
+| Read the workspace, its members, all its events (drafts included) and attendee lists | No | No (404) | Yes | Yes | Yes | Yes |
+| Create, edit and delete any event of the workspace | No | No (404) | No (403) | Yes | Yes | Yes |
+| Rename the workspace; invite, re-role and remove members (not the Owner) | No | No (404) | No (403) | No (403) | Yes | Yes |
+| Transfer ownership; delete the workspace | No | No (404) | No (403) | No (403) | No (403) | Yes |
 
-Both account-registration routes assign User on the server. Client-supplied role fields have no authority. Account creation and default role assignment share one SQL transaction, so a failed role assignment cannot leave a partially created account. Organizer enrollment adds Organizer while retaining User; Organizer is not a replacement for User.
+Membership is read from SQL Server on every request and is not part of the JWT, so role changes, removals and new memberships apply immediately without a new login. Non-members get 404 so a workspace's existence is not revealed. An event is managed only through its own workspace's routes; another workspace's ID returns 404. `Event.OrganizerUserId` records the creating account for history only. Each workspace has exactly one Owner (a filtered unique index enforces it); ownership moves only through `POST /api/workspaces/{id}/ownership`, which makes the previous Owner an Admin.
 
-The `CanManageEvents` policy requires an authenticated Organizer. It protects event creation, update, deletion, the organizer's event listing, and organizer attendee lists. Ownership checks in Application/Infrastructure remain mandatory. Public details/discovery still allow anonymous access, and attendee operations continue to require authentication without an Organizer role.
+Writes that add members or events to a workspace, or delete it, first write the workspace row. This serializes them per workspace, so an invitation cannot be accepted, or an event created, in a workspace that is being deleted, and account deletion's "owns a workspace with other members" check cannot race an acceptance.
 
-To enroll, call `POST /api/users/me/organizer` with a Bearer token and no body. The account is derived only from the trusted authentication context. Success returns:
+Invitations are single-use, expire after 7 days, and store only a SHA-256 hash of the emailed token. The link is `<Frontend:BaseUrl>/invitations/accept?token=...`; the frontend posts the token to `POST /api/invitations/accept` while signed in with the invited address (another account gets 403; an unknown, used, revoked or expired token gets 400). A new invitation for the same address replaces the pending one; resending issues a new token and expiry.
 
-```json
-{
-  "isSuccess": true,
-  "message": "Organizer role granted. Log in again to use organizer features; previous sessions were revoked.",
-  "data": { "roleChanged": true, "requiresLogin": true },
-  "errors": []
-}
-```
+Both account-registration routes assign User on the server. Client-supplied role fields have no authority. Account creation and default role assignment share one SQL transaction, so a failed role assignment cannot leave a partially created account.
 
-Membership and security-stamp rotation commit atomically. The previous JWTs on every device are then invalid; log in again and replace the token in Swagger. Repeating enrollment with a fresh Organizer token returns `roleChanged: false` and `requiresLogin: false` without revoking that token. Concurrent enrollments cannot create duplicate memberships; a racing request may receive 401 or 409 and should refresh authentication/state.
+JWT role claims are checked against current database membership on every authenticated request. A token with removed or otherwise stale roles returns 401, even if an Identity maintenance tool did not rotate the security stamp. Future Identity-role-changing services must rotate the security stamp atomically with their changes; there is no public arbitrary-role assignment endpoint.
 
-JWT role claims are checked against current database membership on every authenticated request. A token with removed or otherwise stale roles returns 401, even if an Identity maintenance tool did not rotate the security stamp. A valid User token attempting an organizer operation returns 403. An Organizer attempting another owner's management operation also returns 403. Future role-changing services must rotate the security stamp atomically with their changes; there is no public arbitrary-role assignment or role-removal endpoint.
-
-The `AddUserAndOrganizerRoles` data migration creates the two roles if absent, assigns User to existing accounts, and assigns Organizer to existing event owners, including owners of deleted events. It preserves unrelated roles and memberships and rotates security/concurrency stamps for accounts receiving new memberships. Apply migrations before serving the new version and have affected users log in again. Demo seeding assigns both roles to the ten organizers and User to the ninety attendees.
-
-This backfill cannot be automatically reversed safely because memberships may predate the migration or change afterward. Its Down migration deliberately refuses destructive guessing. Use a reviewed data migration or a backup restore if rollback of role data is required.
+The `AddUserAndOrganizerRoles` data migration created User and Organizer, assigned User to existing accounts and Organizer to existing event owners. The later `AddWorkspaces` migration gives every account that ever organized an event (soft-deleted events included) a personal workspace as Owner, moves its events there, marks the workspace deleted if the owner account is deleted, then removes the Organizer role and its memberships and rotates those accounts' security stamps, so they log in again. Apply migrations before serving the new version. Neither migration's Down runs automatically; use a reviewed data migration or a backup restore to roll back.
 
 ## 7. API reference
 
@@ -193,18 +187,31 @@ Swagger UI: `/swagger`. OpenAPI document: `/swagger/v1/swagger.json`.
 | `POST /api/auth/logout` | Authenticated | Revoke all account sessions |
 | `GET /api/users/me` | Authenticated | Read own identity/profile summary |
 | `PATCH /api/users/me` | Authenticated | Update names and/or phone number |
-| `POST /api/users/me/organizer` | Authenticated | Opt into Organizer; log in again after a change |
 | `DELETE /api/users/me` | Authenticated | Soft-delete own account; body `{ "password": "..." }`; returns `registrationsCancelled` and `eventsCancelled`; login rate limit applies |
 | `GET /api/users/me/registrations` | Authenticated | Paginated own registration history |
 | `GET /api/events` | Public | Active published discovery |
-| `GET /api/events/mine` | Organizer | Own non-deleted events, all statuses/dates |
-| `GET /api/events/{id}` | Public/owner | Details under visibility rules |
-| `POST /api/events` | Organizer | Create an event owned by the caller |
-| `PUT /api/events` | Organizer + owner | Update using body eventId and rowVersion |
-| `DELETE /api/events/{id}` | Organizer + owner | Soft-delete and cancel active registrations |
+| `GET /api/events/{id}` | Public/members | Details under visibility rules |
 | `POST /api/events/{eventId}/registrations` | Authenticated | Register self; no request body |
 | `DELETE /api/events/{eventId}/registrations/me` | Authenticated | Cancel own registration |
-| `GET /api/events/{eventId}/registrations` | Organizer + owner | Paginated attendee snapshots/statuses |
+| `POST /api/workspaces` | Authenticated | Create a workspace; body `{ "name" }`; the caller becomes Owner; 201 with ID |
+| `GET /api/workspaces` | Authenticated | The caller's workspaces with their role and member count |
+| `GET /api/workspaces/{workspaceId}` | Any member | Workspace summary |
+| `PATCH /api/workspaces/{workspaceId}` | Admin+ | Rename; body `{ "name" }` |
+| `DELETE /api/workspaces/{workspaceId}` | Owner | Soft-delete; returns `eventsCancelled` |
+| `POST /api/workspaces/{workspaceId}/ownership` | Owner | Body `{ "userId" }`; that member becomes Owner, the caller Admin |
+| `GET /api/workspaces/{workspaceId}/members` | Any member | Paginated members with roles |
+| `PATCH /api/workspaces/{workspaceId}/members/{userId}` | Admin+ | Body `{ "role": 1-3 }`; not for the Owner |
+| `DELETE /api/workspaces/{workspaceId}/members/{userId}` | Admin+, or self | Remove a member, or leave; never the Owner |
+| `POST /api/workspaces/{workspaceId}/invitations` | Admin+ | Body `{ "email", "role": 1-3 }`; emails a 7-day link; returns the invitation and `emailSent` |
+| `GET /api/workspaces/{workspaceId}/invitations` | Admin+ | Pending invitations, expired ones flagged |
+| `DELETE /api/workspaces/{workspaceId}/invitations/{invitationId}` | Admin+ | Revoke a pending invitation |
+| `POST /api/workspaces/{workspaceId}/invitations/{invitationId}/resend` | Admin+ | New link and expiry; the old link stops working |
+| `POST /api/invitations/accept` | Authenticated, invited email | Body `{ "token" }`; join with the invited role |
+| `GET /api/workspaces/{workspaceId}/events` | Any member | All the workspace's non-deleted events, all statuses/dates |
+| `POST /api/workspaces/{workspaceId}/events` | Organizer+ | Create an event in the workspace; body is the event |
+| `PUT /api/workspaces/{workspaceId}/events/{eventId}` | Organizer+ | Update; body includes rowVersion |
+| `DELETE /api/workspaces/{workspaceId}/events/{eventId}` | Organizer+ | Soft-delete and cancel active registrations |
+| `GET /api/workspaces/{workspaceId}/events/{eventId}/registrations` | Any member | Paginated attendee snapshots/statuses |
 | `GET /health/live` | Public | Process liveness |
 | `GET /health/ready` | Public | SQL readiness and optional cache status |
 
@@ -225,43 +232,38 @@ Register an account:
 }
 ```
 
-Create an event using future dates appropriate to the execution date:
+Create a workspace with `POST /api/workspaces` and `{ "name": "Training team" }`, then create an event in it with `POST /api/workspaces/{workspaceId}/events`, using future dates appropriate to the execution date:
 
 ```json
 {
-  "ev": {
-    "title": "Backend Engineering Meetup",
-    "description": "A community discussion of API design.",
-    "location": "Paris",
-    "startAt": "2030-06-20T16:00:00Z",
-    "endAt": "2030-06-20T18:00:00Z",
-    "capacity": 30,
-    "price": 0,
-    "status": 1,
-    "category": 0
-  }
+  "title": "Backend Engineering Meetup",
+  "description": "A community discussion of API design.",
+  "location": "Paris",
+  "startAt": "2030-06-20T16:00:00Z",
+  "endAt": "2030-06-20T18:00:00Z",
+  "capacity": 30,
+  "price": 0,
+  "status": 1,
+  "category": 0
 }
 ```
 
-`status`: Draft=0, Published=1, Cancelled=2. Category values run from Technology=0 to Other=17; Swagger exposes the current enum schema. Registration statuses are Confirmed=0 and Cancelled=1; Pending=2 is a legacy/reserved enum value that the current registration API does not create. Registration statuses must not be confused with event statuses.
+`status`: Draft=0, Published=1, Cancelled=2. Workspace roles: Owner=0, Admin=1, Organizer=2, Viewer=3. Category values run from Technology=0 to Other=17; Swagger exposes the current enum schema. Registration statuses are Confirmed=0 and Cancelled=1; Pending=2 is a legacy/reserved enum value that the current registration API does not create. Registration statuses must not be confused with event statuses.
 
-Update an event:
+Update an event with `PUT /api/workspaces/{workspaceId}/events/{eventId}`:
 
 ```json
 {
-  "eventId": "<event GUID>",
-  "updateEventDto": {
-    "title": "Backend Engineering Meetup",
-    "description": "Updated event description.",
-    "location": "Paris",
-    "startAt": "2030-06-20T16:00:00Z",
-    "endAt": "2030-06-20T18:00:00Z",
-    "capacity": 40,
-    "price": 0,
-    "rowVersion": "<base64 value from the latest GET>",
-    "status": 1,
-    "category": 0
-  }
+  "title": "Backend Engineering Meetup",
+  "description": "Updated event description.",
+  "location": "Paris",
+  "startAt": "2030-06-20T16:00:00Z",
+  "endAt": "2030-06-20T18:00:00Z",
+  "capacity": 40,
+  "price": 0,
+  "rowVersion": "<base64 value from the latest GET>",
+  "status": 1,
+  "category": 0
 }
 ```
 
@@ -298,7 +300,7 @@ Malformed JSON/model binding, 404/405/415 on any path (including former page rou
 
 Caching is disabled by default so Redis is not a prerequisite for running the API. Enable it with `Cache__Enabled=true` and `ConnectionStrings__Redis`.
 
-Cached reads are event details, public event pages, and organizer event pages. These contain event information and seat summaries, not attendee identities. Account/JWT/reset data, profile data, attendee lists/history, ownership decisions, and registration writes are not cached. The event cache uses a dedicated keyed DI registration.
+Cached reads are event details, public event pages, and workspace event pages. These contain event information and seat summaries, not attendee identities. Account/JWT/reset data, profile data, attendee lists/history, ownership decisions, and registration writes are not cached. The event cache uses a dedicated keyed DI registration.
 
 Before reusing a cached detail response, the repository checks current visibility and the committed event row version in SQL. Before reusing a cached page, it computes the authorized/filtered page's IDs, versions, total count, and pagination in SQL. Public date filtering therefore still runs on every request, even with warm cache entries.
 
@@ -411,11 +413,11 @@ dotnet build EventPilot.slnx --no-restore
 dotnet test EventPilot.Tests/EventPilot.Tests.csproj --no-restore
 ```
 
-SQL tests create one disposable `EventPilot_SeatTests_*` database per run (`SqlDatabaseFixture`), apply the real migrations once, and drop only that database at the end. Before each test, Respawn empties every table except `__EFMigrationsHistory`, reseeds identities, and the fixture re-creates the User and Organizer roles, so seeded users are always IDs 1–12. This takes the SQL tests from about 83 s to about 13 s. A test that needs a different schema state (the role-migration test) creates and drops its own `_roles` database. The default connection uses local SQL Server with integrated authentication. Override it with `EVENTPILOT_TEST_SQL`; the test account needs permission to create/drop its disposable databases.
+SQL tests create one disposable `EventPilot_SeatTests_*` database per run (`SqlDatabaseFixture`), apply the real migrations once, and drop only that database at the end. Before each test, Respawn empties every table except `__EFMigrationsHistory`, reseeds identities, and the fixture re-creates the User and Organizer roles, so seeded users are always IDs 1–12 (all with the User role; user 1 owns Workspace1 and user 2 owns Workspace2). This takes the SQL tests from about 83 s to about 13 s. Tests that need a different schema state (the role and workspace migration tests) create and drop their own `_roles` and `_workspaces` databases. The default connection uses local SQL Server with integrated authentication. Override it with `EVENTPILOT_TEST_SQL`; the test account needs permission to create/drop its disposable databases.
 
 Set `EVENTPILOT_TEST_REDIS` to run the real Redis integration test. Without it, that test is explicitly skipped. Provide a reachable Redis instance manually. Cache correctness/outage tests use controlled local cache adapters and run independently of a Redis installation.
 
-Coverage includes validation, ownership, visibility, UTC/offset round trips, bounded price filters, ended-event discovery, unique registration, last-seat races, cancellation/rejoin, capacity updates, stale edits, actual SQL deadlock-victim recovery, schema constraints, real Identity authentication/reset/logout, rate limits, history, safe logging, versioned cache behavior, outage fallback, trace correlation, frontend reset links, CORS for allowed and rejected origins, and JSON errors on non-API paths.
+Coverage includes validation, workspace roles and membership (404/403), invitations (single use, expiry, revoke, resend, wrong account, concurrent acceptance), ownership transfer, workspace deletion, the workspace data migration, visibility, UTC/offset round trips, bounded price filters, ended-event discovery, unique registration, last-seat races, cancellation/rejoin, capacity updates, stale edits, actual SQL deadlock-victim recovery, schema constraints, real Identity authentication/reset/logout, rate limits, history, safe logging, versioned cache behavior, outage fallback, trace correlation, frontend reset links, CORS for allowed and rejected origins, and JSON errors on non-API paths.
 
 Tests are tagged `Category=Unit` (no SQL Server needed) or `Category=Integration`. Run `dotnet test EventPilot.Tests/EventPilot.Tests.csproj --no-restore --filter Category=Unit` for fast feedback.
 
@@ -423,7 +425,7 @@ SMTP is replaced with a capture/failure sender. Passing tests do not prove deliv
 
 ## 12. Manual verification and releases
 
-No GitHub Actions workflows are included. Run verification and release preparation manually from the repository root with the .NET 10 SDK, SQL Server, and a reachable Redis instance. Set EVENTPILOT_TEST_SQL and EVENTPILOT_TEST_REDIS for the test services; without the Redis setting, the real Redis integration test is skipped.
+The GitHub Actions workflow `.github/workflows/ci.yml` runs on every push to `master` and every pull request. It builds in Release with `--warnaserror`, runs `Category=Unit` tests, then runs the remaining tests against `mcr.microsoft.com/mssql/server:2022-latest` and `redis:7-alpine` service containers (so the real Redis test runs in CI), and uploads the `.trx` results. It has read-only repository permissions and no deployment step. Run verification and release preparation manually from the repository root with the .NET 10 SDK, SQL Server, and a reachable Redis instance. Set EVENTPILOT_TEST_SQL and EVENTPILOT_TEST_REDIS for the test services; without the Redis setting, the real Redis integration test is skipped.
 
 ```powershell
 dotnet restore EventPilot.slnx

@@ -51,12 +51,11 @@ public sealed class SqlDatabaseFixture : IAsyncLifetime
         await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync();
         await respawner.ResetAsync(connection);
-        // The same roles the AddUserAndOrganizerRoles migration seeds.
+        // The role the migrations leave behind (AddWorkspaces retires Organizer).
         await using var roles = connection.CreateCommand();
         roles.CommandText = """
             INSERT INTO [AspNetRoles] ([Name], [NormalizedName], [ConcurrencyStamp])
-            VALUES (N'User', N'USER', CONVERT(nvarchar(36), NEWID())),
-                   (N'Organizer', N'ORGANIZER', CONVERT(nvarchar(36), NEWID()));
+            VALUES (N'User', N'USER', CONVERT(nvarchar(36), NEWID()));
             """;
         await roles.ExecuteNonQueryAsync();
     }

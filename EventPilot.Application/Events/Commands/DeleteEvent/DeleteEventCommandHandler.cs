@@ -1,26 +1,18 @@
-﻿using EventPilot.Application.Abstractions.Auth;
+using EventPilot.Application.Abstractions.Auth;
 using EventPilot.Application.Events.Interfaces;
+using EventPilot.Application.Workspaces;
+using EventPilot.Domain.Entities;
 using MediatR;
-using System;
-using System.Collections.Generic;
-using System.Text;
 
-namespace EventPilot.Application.Events.Commands.DeleteEvent
+namespace EventPilot.Application.Events.Commands.DeleteEvent;
+
+public class DeleteEventCommandHandler(IEventRepository events, IWorkspaceRepository workspaces, ICurrentUser currentUser)
+    : IRequestHandler<DeleteEventCommand>
 {
-    public class DeleteEventCommandHandler : IRequestHandler<DeleteEventCommand>
+    public async Task Handle(DeleteEventCommand request, CancellationToken cancellationToken)
     {
-        private readonly IEventRepository _eventRepository;
-        private readonly ICurrentUser _currentUser;
-        public DeleteEventCommandHandler(IEventRepository eventRepository, ICurrentUser currentUser)
-        {
-            _eventRepository = eventRepository;
-            _currentUser = currentUser;
-        }
-        public async Task Handle(DeleteEventCommand request, CancellationToken cancellationToken)
-        {
-            if (!_currentUser.IsAuthenticated || _currentUser.UserId is not int userId || userId <= 0)
-                throw new UnauthorizedAccessException("Authentication required.");
-            await _eventRepository.DeleteEvent(request.id, userId, cancellationToken);
-        }
+        var userId = currentUser.RequireUserId();
+        await WorkspaceAccess.RequireAsync(workspaces, request.WorkspaceId, userId, WorkspaceRole.Organizer, cancellationToken);
+        await events.DeleteEventAsync(request.WorkspaceId, request.EventId, cancellationToken);
     }
 }

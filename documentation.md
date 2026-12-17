@@ -14,108 +14,112 @@ The [complete project handbook](docs/PROJECT-HANDBOOK.md) covers architecture, e
 business rules, all API endpoints, configuration, concurrency, caching, monitoring,
 testing, and manual releases.
 
-## Role system
+## Workspaces and roles
 
-The MVP has two roles, stored in Identity's existing role and membership tables:
+Event management is organized in **workspaces**: an organization's private space, like a
+company account. A workspace has a team of members, each with one workspace role, and it
+owns its events. Every account still has the single Identity role **User**, which covers
+browsing, registering for events and managing your own profile. Attendees never need a
+workspace. The former global Organizer role and its self-service enrollment endpoint were
+retired: workspace roles replace them.
 
-| Role | Permissions |
+| Workspace role | Permissions |
 |---|---|
-| User | Browse events, manage own profile, register/cancel own attendance, and view own registration history |
-| Organizer | Retains User capabilities; can create events, list own events, edit/delete own events, and view own events' attendees |
+| Owner (0) | Everything below, plus deleting the workspace and transferring ownership. Exactly one per workspace |
+| Admin (1) | Rename the workspace, invite members, change roles and remove members (never the Owner), plus everything below |
+| Organizer (2) | Create, edit and delete **any** event of the workspace, plus everything below |
+| Viewer (3) | Read the workspace, its members, all its events (drafts included) and their attendee lists |
 
-An Admin role is not introduced. No public endpoint accepts an arbitrary role assignment.
-Anonymous visitors can still browse published events and view public event details.
+A user can belong to several workspaces, with one role in each. Any signed-in user can
+create a workspace (`POST /api/workspaces`) and becomes its Owner.
 
-### Signup and organizer enrollment
+### How requests are authorized
 
-Both `POST /api/auth/register` and the compatibility route `POST /api/users` assign
-User on the server. Signup request fields such as `role`, `roles`, or `isOrganizer`
-do not grant permissions. Account creation and default membership are committed together.
+The workspace is part of the URL, for example `/api/workspaces/{workspaceId}/events`.
+On every request the API reads the caller's membership from SQL Server; it is not in the
+JWT, so a role change, removal or new membership applies to the next request without a
+new login.
 
-To become an organizer in Swagger:
+- Missing or invalid authentication returns 401.
+- A caller who is not a member of the workspace (or whose workspace was deleted) gets 404,
+  so a workspace's existence is not revealed to outsiders.
+- A member whose role is too low gets 403.
+- An event is reachable for management only through its own workspace; another
+  workspace's ID returns 404.
 
-1. Register an account and log in.
-2. Paste `data.accessToken` into Swagger's Authorize dialog.
-3. Call `POST /api/users/me/organizer` with no request body.
-4. After `requiresLogin: true`, log in again. Previous sessions on all devices are revoked.
-5. Replace the old Swagger token with the new token.
-6. Call `GET /api/users/me` to confirm User and Organizer roles, then create/manage events.
+Public discovery (`GET /api/events`) and published event details stay global and anonymous.
+Drafts and cancelled events are visible in details only to members of the event's workspace.
+Event creation records the creating account in `Event.OrganizerUserId` for history, but
+management rights come only from the workspace role.
 
-The enrollment response uses the standard API envelope:
+### Members and ownership
 
-```json
-{
-  "isSuccess": true,
-  "message": "Organizer role granted. Log in again to use organizer features; previous sessions were revoked.",
-  "data": {
-    "roleChanged": true,
-    "requiresLogin": true
-  },
-  "errors": []
-}
-```
+- `GET /api/workspaces/{id}/members` lists members (any member).
+- `PATCH /api/workspaces/{id}/members/{userId}` with `{ "role": 1|2|3 }` changes a role
+  (Owner/Admin). The Owner's role cannot be changed this way, and nobody can be made Owner.
+- `DELETE /api/workspaces/{id}/members/{userId}` removes a member (Owner/Admin, never the
+  Owner). Any member except the Owner can remove themself to leave the workspace.
+- `POST /api/workspaces/{id}/ownership` with `{ "userId": n }` (Owner only) makes an existing
+  member the Owner; the previous Owner becomes an Admin. The Owner cannot leave without this.
+- `DELETE /api/workspaces/{id}` (Owner only) soft-deletes the workspace, revokes its pending
+  invitations, and cancels its events that have not ended together with their registrations.
 
-The caller's account is derived from the validated JWT, never a supplied user ID.
-Organizer is added alongside User. No manual approval is required for this self-service
-MVP. Repeating enrollment with a fresh Organizer token returns both flags as false
-and leaves the token valid. A concurrent request may receive 401 or 409; retrieve
-fresh authentication/state before retrying.
+### Invitations
 
-### Authorization and ownership
+1. An Owner or Admin calls `POST /api/workspaces/{id}/invitations` with
+   `{ "email": "...", "role": 1|2|3 }`. A new invitation replaces a pending one for the same
+   address; inviting an existing member returns 409.
+2. The invitee receives an email linking to the React app:
+   `<Frontend:BaseUrl>/invitations/accept?token=...`. The token is single-use, expires after
+   7 days, and only its SHA-256 hash is stored.
+3. The invitee signs up first if they have no account, logs in **with the invited address**,
+   and the frontend posts `{ "token": "..." }` to `POST /api/invitations/accept`. Another
+   account gets 403; a used, revoked, expired or unknown token gets 400.
 
-The `CanManageEvents` policy requires an authenticated Organizer for:
+Owners and Admins can list pending invitations (`GET .../invitations`, expired ones flagged),
+revoke them (`DELETE .../invitations/{invitationId}`) and resend them
+(`POST .../invitations/{invitationId}/resend`), which issues a new link with a fresh expiry and
+invalidates the old link. If the email cannot be delivered, the invitation is still created and
+the response reports `emailSent: false`.
 
-- `POST /api/events`
-- `PUT /api/events`
-- `DELETE /api/events/{id}`
-- `GET /api/events/mine`
-- `GET /api/events/{eventId}/registrations`
+### Signup
 
-For existing-event mutations and attendee lists, the application also checks that
-`Event.OrganizerUserId` equals the authenticated user ID. An Organizer cannot manage
-another organizer's events. Attendee registration, cancellation, and history require
-authentication but do not require Organizer.
+Both `POST /api/auth/register` and the compatibility route `POST /api/users` assign User on
+the server. Signup request fields such as `role`, `roles`, or `isOrganizer` grant nothing.
+Account creation and default membership are committed together.
 
-Missing/invalid authentication returns 401. A valid User token on an organizer
-endpoint returns 403. An Organizer attempting another owner's management operation
-also receives 403. Hidden or deleted event details retain the existing 404 rules.
+### JWT freshness
 
-### JWT freshness and role changes
-
-JWTs include Identity role claims. Organizer enrollment changes the security stamp
-in the same transaction as membership assignment, invalidating previous tokens.
-Each authenticated request also checks that token roles match current SQL membership.
-This prevents a removed role from remaining usable through an old JWT, even after a
-maintenance change that omitted stamp rotation. Authentication/roles are not cached.
-
-Any future role-changing operation must preserve transactional membership changes,
-security-stamp rotation, and these ownership checks. There is currently no public
-demotion, admin assignment, or arbitrary role-management API.
+JWTs include Identity role claims (only User today). Each authenticated request checks the
+token's security stamp and that its role claims match current SQL membership, so a removed
+role cannot remain usable through an old JWT. Authentication and roles are not cached.
 
 ### Account deletion
 
 `DELETE /api/users/me` with body `{ "password": "..." }` soft-deletes the caller's account
 and revokes every session. Their confirmed seats in events that have not started are freed.
-If they organize events that have not ended, those events are cancelled with their
-registrations and disappear from discovery. Attendees still see them, cancelled, in their
-own history. Past attendance and ended events are kept as history. The email address can be
-used for a new signup afterwards. See the handbook's business rules for the full contract.
+Workspaces they own **alone** are deleted, and those workspaces' events that have not ended are
+cancelled with their registrations and disappear from discovery. Attendees still see them,
+cancelled, in their own history. Their memberships of other workspaces are removed; events they
+created in other workspaces stay with those workspaces. While they own a workspace that has
+other members, deletion returns 409 until they transfer ownership. Past attendance and ended
+events are kept as history. The email address can be used for a new signup afterwards.
 
-### Existing accounts and deployment
+### Existing data and deployment
 
-Apply `AddUserAndOrganizerRoles` before serving the updated API. It:
+Apply the `AddWorkspaces` migration before serving this version. It:
 
-1. Creates User and Organizer if absent without assuming fixed role IDs.
-2. Adds User to existing accounts.
-3. Adds Organizer to existing event owners, including owners of soft-deleted events.
-4. Preserves unrelated roles and memberships.
-5. Rotates security/concurrency stamps for accounts receiving memberships.
+1. Creates a personal workspace ("<first name>'s workspace") for every account that has ever
+   organized an event, soft-deleted events included, with that account as Owner.
+2. Moves each of those accounts' events into their workspace.
+3. Marks the workspace deleted when its owner's account is already deleted.
+4. Removes the Organizer role and its memberships, and rotates the security stamps of the
+   accounts that had it, so they log in again and receive tokens without it.
 
-Affected existing accounts must log in again. The ten demo organizers receive both
-roles. Pending password-reset links tied to a rotated stamp must be requested again.
-The ninety demo attendees receive User. The backfill refuses automatic Down
-migration because it cannot safely infer which memberships to remove later. Use a
-reviewed data migration or backup restore for role-data rollback.
+Its Down migration refuses to run, like `AddUserAndOrganizerRoles` before it: use a reviewed
+data migration or a backup restore to roll back. Demo seeding gives each of the ten demo
+organizers a workspace; organizer01's workspace also has organizer02 as Admin, organizer03
+as Organizer and attendee01 as Viewer.
 
 ```powershell
 .\.tools\dotnet-ef database update --project EventPilot.Infrastructure --startup-project EventPilot.Web
@@ -125,14 +129,15 @@ reviewed data migration or backup restore for role-data rollback.
 
 | Component | Responsibility |
 |---|---|
-| `Application/Abstractions/Auth/AppRoles.cs` | Canonical role names |
-| `Application/Users/Commands/BecomeOrganizer` | Trusted-user enrollment command and response |
-| `Infrastructure/Identity/IdentityService.cs` | Atomic signup/enrollment and session revocation |
-| `Web/Auth/AuthorizationPolicies.cs` | Organizer policy name |
-| `Web/Program.cs` | Policy registration |
+| `Domain/Entities/Workspace.cs` | Workspace, member, invitation and role model |
+| `Application/Workspaces/WorkspaceAccess.cs` | Permission rules (404 for non-members, 403 for low roles) |
+| `Application/Workspaces/*Commands.cs` | Workspace, member and invitation commands, queries and validators |
+| `Infrastructure/Persistance/Repositories/WorkspaceRepository.cs` | Membership reads and serialized workspace writes |
+| `Infrastructure/Identity/IdentityService.cs` | Signup, session revocation and account deletion |
+| `Web/Controllers/WorkspacesController.cs`, `WorkspaceEventsController.cs`, `InvitationsController.cs` | Workspace API |
 | `Web/Auth/JwtAccountValidation.cs` | Account, stamp, and current-role validation |
-| `Infrastructure/Migrations/*_AddUserAndOrganizerRoles.cs` | Existing-account backfill |
-| `Tests/RoleWorkflowTests.cs` | Signup, role policies, enrollment, races, rollback, and migration tests |
+| `Infrastructure/Migrations/*_AddWorkspaces.cs` | Personal workspaces for existing organizers; Organizer role retired |
+| `Tests/WorkspaceWorkflowTests.cs`, `Tests/WorkspaceAccessTests.cs` | Workspace, role, invitation, deletion and migration tests |
 
 Paths in the map are relative to their corresponding EventPilot projects. See the
 [handbook](docs/PROJECT-HANDBOOK.md) for the complete API and operational contract.

@@ -65,8 +65,9 @@ public sealed partial class SqlIntegrationTests
             var generator = new JwtTokenGenerator(Options.Create(new JwtOptions {
                 Key = TestJwtKey, Issuer = "EventPilot.Tests", Audience = "EventPilot.Tests", ExpireMinutes = 30
             }));
-            string[] roles = user <= 2 ? ["User", "Organizer"] : ["User"];
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", generator.GenerateToken(user.Value, "test@example.com", roles, "integration-test-stamp").Token);
+            // Every seeded account has only the User role; management rights come from workspace membership.
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
+                generator.GenerateToken(user.Value, "test@example.com", ["User"], "integration-test-stamp").Token);
         }
         return client;
     }
@@ -119,20 +120,20 @@ public sealed partial class SqlIntegrationTests
         var dto = UpdatedEvent();
         dto.RowVersion = detail.RowVersion;
         dto.Status = EventStatus.Published;
-        Assert.Equal(HttpStatusCode.OK, (await owner.PutAsJsonAsync("/api/events", new { eventId = id, updateEventDto = dto })).StatusCode);
-        Assert.Equal(HttpStatusCode.Conflict, (await owner.PutAsJsonAsync("/api/events", new { eventId = id, updateEventDto = dto })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.PutAsJsonAsync(EventUrl(Workspace1, id), dto)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await owner.PutAsJsonAsync(EventUrl(Workspace1, id), dto)).StatusCode);
         using var anonymous = Client(api);
         var published = (await anonymous.GetFromJsonAsync<ApiResult<EventDto>>($"/api/events/{id}"))!.Data!;
         Assert.Equal(EventStatus.Published, published.Status);
         Assert.NotEqual(detail.RowVersion, published.RowVersion);
         dto.RowVersion = published.RowVersion;
         dto.Status = EventStatus.Draft;
-        Assert.Equal(HttpStatusCode.Conflict, (await owner.PutAsJsonAsync("/api/events", new { eventId = id, updateEventDto = dto })).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await owner.PutAsJsonAsync(EventUrl(Workspace1, id), dto)).StatusCode);
         dto.Status = EventStatus.Cancelled;
-        Assert.Equal(HttpStatusCode.OK, (await owner.PutAsJsonAsync("/api/events", new { eventId = id, updateEventDto = dto })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.PutAsJsonAsync(EventUrl(Workspace1, id), dto)).StatusCode);
         dto.RowVersion = (await owner.GetFromJsonAsync<ApiResult<EventDto>>($"/api/events/{id}"))!.Data!.RowVersion;
         dto.Status = EventStatus.Published;
-        Assert.Equal(HttpStatusCode.Conflict, (await owner.PutAsJsonAsync("/api/events", new { eventId = id, updateEventDto = dto })).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await owner.PutAsJsonAsync(EventUrl(Workspace1, id), dto)).StatusCode);
     }
 
     [Fact]
@@ -141,13 +142,19 @@ public sealed partial class SqlIntegrationTests
         var id = await Event(3);
         await Register(id, 2); await Register(id, 3); await Register(id, 4);
         await using var api = Api();
+        await AddMember(Workspace1, 5, WorkspaceRole.Viewer);
         using var owner = Client(api, 1);
         using var other = Client(api, 2);
+        using var viewer = Client(api, 5);
         using var anonymous = Client(api);
-        var url = $"/api/events/{id}/registrations";
+        var url = EventUrl(Workspace1, id) + "/registrations";
         await AssertError(await anonymous.GetAsync(url), HttpStatusCode.Unauthorized);
-        await AssertError(await other.GetAsync(url), HttpStatusCode.Forbidden);
-        await AssertError(await other.DeleteAsync($"/api/events/{id}"), HttpStatusCode.Forbidden);
+        // Outsiders cannot even learn that the workspace exists; a Viewer may read but not manage.
+        await AssertError(await other.GetAsync(url), HttpStatusCode.NotFound);
+        await AssertError(await other.DeleteAsync(EventUrl(Workspace1, id)), HttpStatusCode.NotFound);
+        await AssertError(await other.GetAsync(EventUrl(Workspace2, id) + "/registrations"), HttpStatusCode.NotFound);
+        await AssertError(await viewer.DeleteAsync(EventUrl(Workspace1, id)), HttpStatusCode.Forbidden);
+        Assert.Equal(HttpStatusCode.OK, (await viewer.GetAsync(url)).StatusCode);
         await AssertError(await owner.GetAsync(url + "?pageSize=101"), HttpStatusCode.BadRequest);
         await AssertError(await owner.GetAsync(url + "?pageNumber=abc"), HttpStatusCode.BadRequest);
         await AssertError(await anonymous.GetAsync("/api/not-a-route"), HttpStatusCode.NotFound);
@@ -159,8 +166,8 @@ public sealed partial class SqlIntegrationTests
         var items2 = page2.RootElement.GetProperty("data").GetProperty("items");
         Assert.Equal(2, items1.GetArrayLength()); Assert.Equal(1, items2.GetArrayLength());
         Assert.DoesNotContain(items2[0].GetProperty("registrationId").GetInt32(), items1.EnumerateArray().Select(x => x.GetProperty("registrationId").GetInt32()));
-        await AssertError(await owner.PutAsync("/api/events", new StringContent("{broken", Encoding.UTF8, "application/json")), HttpStatusCode.BadRequest);
-        await AssertError(await owner.PutAsJsonAsync("/api/events", new { eventId = id, updateEventDto = UpdatedEvent() }), HttpStatusCode.BadRequest);
+        await AssertError(await owner.PutAsync(EventUrl(Workspace1, id), new StringContent("{broken", Encoding.UTF8, "application/json")), HttpStatusCode.BadRequest);
+        await AssertError(await owner.PutAsJsonAsync(EventUrl(Workspace1, id), UpdatedEvent()), HttpStatusCode.BadRequest);
     }
 
     [Fact]
@@ -174,6 +181,8 @@ public sealed partial class SqlIntegrationTests
         await AssertError(await client.PostAsJsonAsync("/api/users", user with { email = "weak@example.com", password = "abcdefgh" }), HttpStatusCode.BadRequest);
         await AssertError(await client.PostAsJsonAsync("/api/auth/reset-password", new { email = user.email, token = "invalid", newPassword = user.password }), HttpStatusCode.BadRequest);
     }
+
+    private static string EventUrl(Guid workspaceId, Guid eventId) => $"/api/workspaces/{workspaceId}/events/{eventId}";
 
     private static async Task AssertError(HttpResponseMessage response, HttpStatusCode status)
     {
@@ -214,7 +223,7 @@ public sealed partial class SqlIntegrationTests
     }
 
     [Fact]
-    public async Task Api_publishing_past_event_and_editing_another_owners_event_are_rejected()
+    public async Task Api_publishing_past_event_and_editing_another_workspaces_event_are_rejected()
     {
         var id = await Event();
         await using (var db = new EventPilotDbContext(options))
@@ -232,8 +241,12 @@ public sealed partial class SqlIntegrationTests
         dto.Status = EventStatus.Published;
         dto.StartAt = DateTime.UtcNow.AddDays(-2);
         dto.EndAt = DateTime.UtcNow.AddDays(-1);
-        await AssertError(await owner.PutAsJsonAsync("/api/events", new { eventId = id, updateEventDto = dto }), HttpStatusCode.Conflict);
-        await AssertError(await other.PutAsJsonAsync("/api/events", new { eventId = id, updateEventDto = dto }), HttpStatusCode.Forbidden);
+        await AssertError(await owner.PutAsJsonAsync(EventUrl(Workspace1, id), dto), HttpStatusCode.Conflict);
+        // Another workspace's Owner can neither reach this workspace nor address the event through their own.
+        await AssertError(await other.PutAsJsonAsync(EventUrl(Workspace1, id), dto), HttpStatusCode.NotFound);
+        await AssertError(await other.PutAsJsonAsync(EventUrl(Workspace2, id), dto), HttpStatusCode.NotFound);
+        await AddMember(Workspace1, 2, WorkspaceRole.Viewer);
+        await AssertError(await other.PutAsJsonAsync(EventUrl(Workspace1, id), dto), HttpStatusCode.Forbidden);
     }
 
 
@@ -245,17 +258,19 @@ public sealed partial class SqlIntegrationTests
         await using var api = Api();
         using var owner = Client(api, 1);
         using var anonymous = Client(api);
-        await AssertError(await anonymous.PostAsJsonAsync("/api/events", new { }), HttpStatusCode.Unauthorized);
-        await AssertError(await anonymous.DeleteAsync($"/api/events/{id}"), HttpStatusCode.Unauthorized);
-        await AssertError(await owner.GetAsync($"/api/events/{Guid.NewGuid()}/registrations"), HttpStatusCode.NotFound);
+        await AssertError(await anonymous.PostAsJsonAsync($"/api/workspaces/{Workspace1}/events", new { }), HttpStatusCode.Unauthorized);
+        await AssertError(await anonymous.DeleteAsync(EventUrl(Workspace1, id)), HttpStatusCode.Unauthorized);
+        await AssertError(await owner.GetAsync(EventUrl(Workspace1, Guid.NewGuid()) + "/registrations"), HttpStatusCode.NotFound);
+        // The former management routes are gone.
+        await AssertError(await owner.DeleteAsync($"/api/events/{id}"), HttpStatusCode.MethodNotAllowed);
 
-        Assert.Equal(HttpStatusCode.OK, (await owner.DeleteAsync($"/api/events/{id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.DeleteAsync(EventUrl(Workspace1, id))).StatusCode);
 
         await AssertError(await owner.GetAsync($"/api/events/{id}"), HttpStatusCode.NotFound);
-        await AssertError(await owner.GetAsync($"/api/events/{id}/registrations"), HttpStatusCode.NotFound);
-        await AssertError(await owner.DeleteAsync($"/api/events/{id}"), HttpStatusCode.NotFound);
+        await AssertError(await owner.GetAsync(EventUrl(Workspace1, id) + "/registrations"), HttpStatusCode.NotFound);
+        await AssertError(await owner.DeleteAsync(EventUrl(Workspace1, id)), HttpStatusCode.NotFound);
         Assert.DoesNotContain(id.ToString(), await anonymous.GetStringAsync("/api/events"));
-        Assert.DoesNotContain(id.ToString(), await owner.GetStringAsync("/api/events/mine"));
+        Assert.DoesNotContain(id.ToString(), await owner.GetStringAsync($"/api/workspaces/{Workspace1}/events"));
         await using var db = new EventPilotDbContext(options);
         var registration = await db.Registrations.IgnoreQueryFilters().SingleAsync(x => x.EventId == id);
         Assert.Equal(RegistrationStatus.Cancelled, registration.Status);
@@ -279,7 +294,7 @@ public sealed partial class SqlIntegrationTests
             Audience = defect == "audience" ? "someone-else" : "EventPilot.Tests",
             ExpireMinutes = defect == "expired" ? -5 : 30
         };
-        string[] roles = defect == "extra-role" ? ["User", "Organizer"] : ["User"];
+        string[] roles = defect == "extra-role" ? ["User", "Admin"] : ["User"];
         var stamp = defect == "security-stamp" ? "stale-stamp" : "integration-test-stamp";
         var token = new JwtTokenGenerator(Options.Create(jwt)).GenerateToken(3, "user3@example.com", roles, stamp).Token;
         await using var api = Api();

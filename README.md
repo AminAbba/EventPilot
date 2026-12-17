@@ -11,7 +11,7 @@ frontend that calls the API cross-origin. Payments are outside the current scope
 
 ## Documentation
 
-- [Documentation and role system](documentation.md): access rules and organizer enrollment.
+- [Documentation, workspaces and roles](documentation.md): access rules, workspace roles and invitations.
 - [Complete project handbook](docs/PROJECT-HANDBOOK.md): architecture, business rules,
   API contracts, setup, security, caching, observability, testing, and manual release guidance.
 
@@ -34,10 +34,14 @@ If `.tools` already contains dotnet-ef, omit installation. Open
 `https://localhost:7287/swagger`, register, log in, and paste the returned access
 token into Authorize. Readiness is at `/health/ready` and liveness at `/health/live`.
 
-New accounts have the User role. To create/manage events, call
-`POST /api/users/me/organizer`, log in again, and replace your Swagger token.
-Organizer permissions never bypass event ownership. The role migration preserves
-existing owners' Organizer access and requires affected accounts to log in again.
+New accounts have the User role, which is enough to discover events and register.
+To create and manage events, call `POST /api/workspaces` with `{ "name": "My team" }`: you
+become the workspace's Owner. Manage its events under `/api/workspaces/{workspaceId}/events`
+and invite teammates as Admin, Organizer or Viewer with
+`POST /api/workspaces/{workspaceId}/invitations`. Workspace roles are checked on every request,
+so no new login is needed after a role change. The `AddWorkspaces` migration gives every
+existing event owner a personal workspace containing their events and retires the old
+Organizer role; affected accounts must log in again.
 
 Keep secrets outside source control. Signing/SMTP credentials previously committed
 to repository history must remain rotated; removing a value from appsettings does
@@ -95,6 +99,8 @@ Development-only seeding applies migrations and populates an empty database with
 100 users, 250 upcoming published events, and demo registrations. It skips an
 already-populated database and exits without starting the server.
 
+Each demo organizer owns a workspace with its events; organizer01's workspace also has
+organizer02 (Admin), organizer03 (Organizer) and attendee01 (Viewer) as members.
 Demo accounts: `organizer01@example.com`–`organizer10@example.com` and
 `attendee01@example.com`–`attendee90@example.com`. Demo password: `EventPilot2026!`.
 Do not use demo accounts or seeding in production.
@@ -102,4 +108,7 @@ Do not use demo accounts or seeding in production.
 ## Releases
 
 Build, test, publish, and deploy manually using the handbook's release procedure.
-No GitHub Actions workflows are included.
+Continuous integration runs in GitHub Actions (`.github/workflows/ci.yml`) on every push to
+`master` and every pull request: a Release build with warnings as errors, the unit tests, then
+the integration tests against SQL Server and Redis service containers. Test results are uploaded
+as a `test-results` artifact. CI does not deploy; releases remain manual.

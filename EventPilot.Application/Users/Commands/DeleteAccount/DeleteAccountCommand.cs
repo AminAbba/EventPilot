@@ -5,8 +5,8 @@ using MediatR;
 
 namespace EventPilot.Application.Users.Commands.DeleteAccount;
 
-// What deleting the account released: the caller's seats in upcoming events, and, for an
-// organizer, the events that were cancelled because nobody runs them any more.
+// What deleting the account released: the caller's seats in upcoming events, and the events
+// of workspaces the caller owned alone, which were cancelled because nobody runs them any more.
 public sealed record AccountDeletionResult(int RegistrationsCancelled, int EventsCancelled);
 
 // The current password is required so a stolen access token alone cannot delete an account.

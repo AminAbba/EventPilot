@@ -8,11 +8,11 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
-// Pure business rules behind PUT /api/events: no database, runs in milliseconds.
+// Pure business rules behind PUT /api/workspaces/{workspaceId}/events/{eventId}: no database, runs in milliseconds.
 [Trait("Category", "Unit")]
 public sealed class EventManagementRulesTests
 {
-    private const int Owner = 1;
+    private const WorkspaceRole Owner = WorkspaceRole.Owner;
 
     [Theory]
     [InlineData(EventStatus.Draft, EventStatus.Draft)]
@@ -126,21 +126,21 @@ public sealed class EventManagementRulesTests
     }
 
     [Theory]
-    [InlineData(null)]
-    [InlineData(0)]
-    [InlineData(-3)]
-    public void Missing_identity_is_unauthorized(int? userId)
+    [InlineData(WorkspaceRole.Owner)]
+    [InlineData(WorkspaceRole.Admin)]
+    [InlineData(WorkspaceRole.Organizer)]
+    public void Owners_admins_and_organizers_can_edit_any_workspace_event(WorkspaceRole role)
     {
         var ev = Existing(EventStatus.Draft);
-        Assert.Throws<UnauthorizedAccessException>(() => EventManagementRules.ApplyUpdate(ev, Update(ev), 0, userId));
-        AssertUnchanged(ev, EventStatus.Draft);
+        EventManagementRules.ApplyUpdate(ev, Update(ev), 0, role);
+        Assert.Equal("New title", ev.Title);
     }
 
     [Fact]
-    public void Another_organizer_is_forbidden()
+    public void Viewer_is_forbidden()
     {
         var ev = Existing(EventStatus.Draft);
-        Assert.Throws<ForbiddenException>(() => EventManagementRules.ApplyUpdate(ev, Update(ev), 0, Owner + 1));
+        Assert.Throws<ForbiddenException>(() => EventManagementRules.ApplyUpdate(ev, Update(ev), 0, WorkspaceRole.Viewer));
         AssertUnchanged(ev, EventStatus.Draft);
     }
 
@@ -149,7 +149,7 @@ public sealed class EventManagementRulesTests
         var start = startAt ?? DateTime.UtcNow.AddDays(5);
         return new Event
         {
-            Id = Guid.NewGuid(), OrganizerUserId = Owner, Title = "Old", Description = "Old", Location = "Old",
+            Id = Guid.NewGuid(), OrganizerUserId = 1, Title = "Old", Description = "Old", Location = "Old",
             Capacity = 10, Price = 0, Status = status, Category = EventCategory.Business,
             StartAt = start, EndAt = start.AddHours(2), RowVersion = [1, 2, 3, 4, 5, 6, 7, 8]
         };

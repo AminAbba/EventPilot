@@ -1,4 +1,4 @@
-﻿using EventPilot.Application.Common.Models;
+using EventPilot.Application.Common.Models;
 using EventPilot.Application.Users.Commands.CreateUser;
 using EventPilot.Application.Abstractions.Models;
 using EventPilot.Application.Registrations.Queries;
@@ -9,7 +9,6 @@ using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
-using EventPilot.Application.Users.Commands.BecomeOrganizer;
 using EventPilot.Application.Users.Commands.DeleteAccount;
 
 namespace EventPilot.Web.Controllers;
@@ -23,17 +22,6 @@ public sealed class UsersController : ControllerBase
     public UsersController(IMediator mediator)
     {
         _mediator = mediator;
-    }
-
-    [Authorize]
-    [HttpPost("me/organizer")]
-    [ProducesResponseType(typeof(ApiResult<OrganizerEnrollmentResult>), StatusCodes.Status200OK)]
-    public async Task<IActionResult> BecomeOrganizer(CancellationToken ct)
-    {
-        var result = await _mediator.Send(new BecomeOrganizerCommand(), ct);
-        return Ok(ApiResult<OrganizerEnrollmentResult>.Success(result, result.RequiresLogin
-            ? "Organizer role granted. Log in again to use organizer features; previous sessions were revoked."
-            : "You are already an organizer."));
     }
 
     [Authorize]
@@ -63,7 +51,8 @@ public sealed class UsersController : ControllerBase
     }
 
     // Soft-deletes the caller's account and revokes all sessions. Frees the caller's seats in upcoming
-    // events and cancels the upcoming events they organize. Shares the login rate limit (password check).
+    // events and deletes the workspaces they own alone, cancelling those workspaces' events that have not
+    // ended. Returns 409 while they own a workspace with other members. Shares the login rate limit.
     [Authorize]
     [HttpDelete("me")]
     [EnableRateLimiting("login")]

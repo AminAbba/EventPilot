@@ -15,10 +15,11 @@ public sealed class ListEventQueryValidator : AbstractValidator<ListEventQuery>
     }
 }
 
-public sealed class ListMyEventsQueryValidator : AbstractValidator<ListMyEventsQuery>
+public sealed class ListWorkspaceEventsQueryValidator : AbstractValidator<ListWorkspaceEventsQuery>
 {
-    public ListMyEventsQueryValidator()
+    public ListWorkspaceEventsQueryValidator()
     {
+        RuleFor(x => x.WorkspaceId).NotEmpty();
         RuleFor(x => x.PageNumber).GreaterThan(0);
         RuleFor(x => x.PageSize).InclusiveBetween(1, 100);
         RuleFor(x => x).Must(x => ((long)x.PageNumber - 1) * x.PageSize <= int.MaxValue)
