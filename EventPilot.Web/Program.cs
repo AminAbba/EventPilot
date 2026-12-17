@@ -55,6 +55,7 @@ builder.Services
     {
         options.User.RequireUniqueEmail = true;
         options.Password.RequiredLength = 8;
+        options.User.RequireUniqueEmail = true;
     })
     .AddRoles<IdentityRole<int>>()
     .AddSignInManager()

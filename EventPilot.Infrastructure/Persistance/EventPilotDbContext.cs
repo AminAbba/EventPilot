@@ -48,6 +48,22 @@ namespace EventPilot.Infrastructure.Persistence
                 u.Property(x => x.FirstName).HasMaxLength(100);
                 u.Property(x => x.LastName).HasMaxLength(100);
                 u.Property(x => x.PhoneNumber).HasMaxLength(30);
+
+                u.Property(x => x.IsDeleted)
+                    .IsRequired()
+                    .HasDefaultValue(false);
+
+                u.HasQueryFilter(x => !x.IsDeleted);
+
+                u.HasIndex(x => x.NormalizedUserName)
+                    .HasDatabaseName("UserNameIndex")
+                    .IsUnique()
+                    .HasFilter("[IsDeleted] = 0 AND [NormalizedUserName] IS NOT NULL");
+
+                u.HasIndex(x => x.NormalizedEmail)
+                    .HasDatabaseName("EmailIndex")
+                    .IsUnique()
+                    .HasFilter("[IsDeleted] = 0 AND [NormalizedEmail] IS NOT NULL");
             });
 
             modelBuilder.Entity<Event>()
