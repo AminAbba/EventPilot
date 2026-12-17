@@ -36,6 +36,8 @@ internal sealed class TestIdentityService(int userId) : IIdentityService
     public Task SendPasswordResetLinkAsync(string email, string resetLinkBase, CancellationToken ct) => throw new NotSupportedException();
     public Task ResetPasswordAsync(string email, string token, string newPassword, CancellationToken ct) => throw new NotSupportedException();
     public Task UpdateUserInfo(int? userId, UpdateUserProfileDto dto, CancellationToken ct) => throw new NotSupportedException();
+    public Task<EventPilot.Application.Users.Commands.DeleteAccount.AccountDeletionResult> DeleteAccountAsync(
+        int userId, string password, CancellationToken ct) => throw new NotSupportedException();
 }
 
 internal sealed class FailingEventRepository : IEventRepository

@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using EventPilot.Application.Users.Commands.BecomeOrganizer;
+using EventPilot.Application.Users.Commands.DeleteAccount;
 
 namespace EventPilot.Web.Controllers;
 
@@ -59,6 +60,18 @@ public sealed class UsersController : ControllerBase
     {
         var me = await _mediator.Send(new GetMeQuery(), ct);
         return Ok(ApiResult<MeDto>.Success(me));
+    }
+
+    // Soft-deletes the caller's account and revokes all sessions. Frees the caller's seats in upcoming
+    // events and cancels the upcoming events they organize. Shares the login rate limit (password check).
+    [Authorize]
+    [HttpDelete("me")]
+    [EnableRateLimiting("login")]
+    [ProducesResponseType(typeof(ApiResult<AccountDeletionResult>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> DeleteAccount([FromBody] DeleteAccountCommand command, CancellationToken ct)
+    {
+        var result = await _mediator.Send(command, ct);
+        return Ok(ApiResult<AccountDeletionResult>.Success(result, "Account deleted. All sessions were revoked."));
     }
 
     [Authorize]

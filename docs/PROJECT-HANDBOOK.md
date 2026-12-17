@@ -57,6 +57,8 @@ Controllers dispatch MediatR requests. Validation runs before the operation hand
 
 ASP.NET Core Identity manages integer account IDs, normalized usernames/emails, password hashes, lockout, roles, security stamps, and reset tokens. Email is also used as the username. Names and optional profile fields are stored on `ApplicationUser`.
 
+Accounts are soft-deleted: `IsDeleted`/`DeletedAt` on `ApplicationUser`, a global query filter that hides deleted accounts from Identity lookups (so their JWTs, logins, and recovery requests fail), and unique email/username indexes filtered to active accounts, so a deleted account's email can sign up again.
+
 Passwords are never stored in plaintext. The minimum policy is eight characters with uppercase, lowercase, a digit, and a non-alphanumeric character. Password inputs are capped at 256 characters.
 
 ### 3.2 Event
@@ -96,6 +98,7 @@ Capacity means the configured seat limit, not a mutable remaining-seat counter. 
 | Attendee cancellation | Cancels only the caller's registration; repeating cancellation is harmless; no additional cancellation deadline is enforced |
 | Event cancellation/deletion | Cancels active registrations atomically while retaining history |
 | History | A user sees only their own registrations, including cancelled registrations and soft-deleted events |
+| Account deletion | Requires the current password. In one transaction: the account is soft-deleted and all its sessions revoked; its confirmed registrations in events that have not started are cancelled, freeing the seats; events it organizes that have not ended (draft, published, or ongoing) are cancelled together with their active registrations, which removes them from discovery and public details. Registrations for started events and ended events remain as history. Registrations racing the deletion are rejected |
 
 Creation accepts any valid event status, with Draft as the default. Creating an already-cancelled event is supported but usually not useful. Category and date filtering are not implemented; the MVP supports title search and exact price filtering.
 
@@ -127,7 +130,7 @@ Registrations also advance the event version. An organizer editing while attende
 
 After acquiring the event write lock, the store reads registration state and the confirmed count, applies the business decision, and saves atomically. Concurrent version changes and SQL deadlock victim errors retry at most five times with short randomized backoff. Exhaustion returns a retryable 409. Other errors are not blindly retried.
 
-Organizer cancellation/deletion saves the event first and cancels its registrations in the same transaction. All registration mutations must continue through these coordinated paths. Direct SQL updates or new writers that bypass this protocol can break both capacity guarantees and version-based cache invalidation.
+Organizer cancellation/deletion saves the event first and cancels its registrations in the same transaction. Account deletion writes the account row first, then locks each affected event (advancing its row version) before cancelling registrations; the seat store re-reads the account with a locking read after taking the event lock, so a registration racing a deletion waits and is then rejected. The rare deadlock between the two is retried on both sides. All registration mutations must continue through these coordinated paths. Direct SQL updates or new writers that bypass this protocol can break both capacity guarantees and version-based cache invalidation.
 
 ## 6. Authentication and account workflows
 
@@ -191,6 +194,7 @@ Swagger UI: `/swagger`. OpenAPI document: `/swagger/v1/swagger.json`.
 | `GET /api/users/me` | Authenticated | Read own identity/profile summary |
 | `PATCH /api/users/me` | Authenticated | Update names and/or phone number |
 | `POST /api/users/me/organizer` | Authenticated | Opt into Organizer; log in again after a change |
+| `DELETE /api/users/me` | Authenticated | Soft-delete own account; body `{ "password": "..." }`; returns `registrationsCancelled` and `eventsCancelled`; login rate limit applies |
 | `GET /api/users/me/registrations` | Authenticated | Paginated own registration history |
 | `GET /api/events` | Public | Active published discovery |
 | `GET /api/events/mine` | Organizer | Own non-deleted events, all statuses/dates |
@@ -358,7 +362,7 @@ dotnet restore EventPilot.slnx
 $eventPilotKey = [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 dotnet user-secrets set "Jwt:Key" "$eventPilotKey" --project EventPilot.Web
 dotnet user-secrets set "ConnectionStrings:DefaultConnection" "Server=.;Database=EventPilotDb;Integrated Security=true;TrustServerCertificate=true" --project EventPilot.Web
-dotnet tool install dotnet-ef --tool-path .tools --version 10.0.2
+dotnet tool install dotnet-ef --tool-path .tools --version 10.0.16
 .\.tools\dotnet-ef database update --project EventPilot.Infrastructure --startup-project EventPilot.Web
 dotnet dev-certs https --trust
 dotnet run --project EventPilot.Web --launch-profile https
@@ -407,7 +411,7 @@ dotnet build EventPilot.slnx --no-restore
 dotnet test EventPilot.Tests/EventPilot.Tests.csproj --no-restore
 ```
 
-SQL tests create unique disposable `EventPilot_SeatTests_*` databases, apply real migrations, and delete only those databases. The default connection uses local SQL Server with integrated authentication. Override it with `EVENTPILOT_TEST_SQL`; the test account needs permission to create/drop its disposable databases.
+SQL tests create one disposable `EventPilot_SeatTests_*` database per run (`SqlDatabaseFixture`), apply the real migrations once, and drop only that database at the end. Before each test, Respawn empties every table except `__EFMigrationsHistory`, reseeds identities, and the fixture re-creates the User and Organizer roles, so seeded users are always IDs 1–12. This takes the SQL tests from about 83 s to about 13 s. A test that needs a different schema state (the role-migration test) creates and drops its own `_roles` database. The default connection uses local SQL Server with integrated authentication. Override it with `EVENTPILOT_TEST_SQL`; the test account needs permission to create/drop its disposable databases.
 
 Set `EVENTPILOT_TEST_REDIS` to run the real Redis integration test. Without it, that test is explicitly skipped. Provide a reachable Redis instance manually. Cache correctness/outage tests use controlled local cache adapters and run independently of a Redis installation.
 

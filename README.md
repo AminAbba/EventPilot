@@ -24,7 +24,7 @@ dotnet restore EventPilot.slnx
 $eventPilotKey = [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 dotnet user-secrets set "Jwt:Key" "$eventPilotKey" --project EventPilot.Web
 dotnet user-secrets set "ConnectionStrings:DefaultConnection" "Server=.;Database=EventPilotDb;Integrated Security=true;TrustServerCertificate=true" --project EventPilot.Web
-dotnet tool install dotnet-ef --tool-path .tools --version 10.0.2
+dotnet tool install dotnet-ef --tool-path .tools --version 10.0.16
 .\.tools\dotnet-ef database update --project EventPilot.Infrastructure --startup-project EventPilot.Web
 dotnet dev-certs https --trust
 dotnet run --project EventPilot.Web --launch-profile https
@@ -66,7 +66,7 @@ dotnet test EventPilot.Tests/EventPilot.Tests.csproj --no-restore
 dotnet test EventPilot.Tests/EventPilot.Tests.csproj --no-restore --filter Category=Unit
 ```
 
-SQL tests use unique disposable databases. Override the SQL connection with
+SQL tests migrate one disposable database per run and reset it between tests with Respawn. Override the SQL connection with
 `EVENTPILOT_TEST_SQL`. Set `EVENTPILOT_TEST_REDIS` to include the real Redis test;
 otherwise that test is explicitly skipped. Provision the test services manually.
 

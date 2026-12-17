@@ -20,21 +20,17 @@ using Xunit;
 
 namespace EventPilot.Tests;
 
-// Each test run uses a separate database.
+// One disposable database per test run (see SqlDatabaseFixture); every test starts from an emptied
+// database with the same seed: users 1-2 are organizers, users 3-12 are plain users.
 [Trait("Category", "Integration")]
-public sealed partial class SqlIntegrationTests : IAsyncLifetime
+public sealed partial class SqlIntegrationTests(SqlDatabaseFixture database) : IAsyncLifetime, IClassFixture<SqlDatabaseFixture>
 {
-    private readonly string databaseName = "EventPilot_SeatTests_" + Guid.NewGuid().ToString("N");
-    private DbContextOptions<EventPilotDbContext> options = null!;
+    private readonly string databaseName = database.DatabaseName;
+    private readonly DbContextOptions<EventPilotDbContext> options = database.Options;
     public async Task InitializeAsync()
     {
-        var connection = new SqlConnectionStringBuilder(
-            Environment.GetEnvironmentVariable("EVENTPILOT_TEST_SQL")
-            ?? "Server=localhost;Integrated Security=true;TrustServerCertificate=true");
-        connection.InitialCatalog = databaseName;
-        options = new DbContextOptionsBuilder<EventPilotDbContext>().UseSqlServer(connection.ConnectionString).Options;
+        await database.ResetAsync();
         await using var db = new EventPilotDbContext(options);
-        await db.Database.MigrateAsync();
         db.Users.AddRange(Enumerable.Range(1, 12).Select(id => new ApplicationUser {
             UserName = $"user{id}", NormalizedUserName = $"USER{id}", SecurityStamp = "integration-test-stamp",
             Email = $"user{id}@example.com", FirstName = "User", LastName = id.ToString()
@@ -52,13 +48,7 @@ public sealed partial class SqlIntegrationTests : IAsyncLifetime
         }
         await db.SaveChangesAsync();
     }
-    public async Task DisposeAsync()
-    {
-        await using var db = new EventPilotDbContext(options);
-        Assert.Equal(databaseName, db.Database.GetDbConnection().Database);
-        Assert.StartsWith("EventPilot_SeatTests_", databaseName);
-        await db.Database.EnsureDeletedAsync();
-    }
+    public Task DisposeAsync() => Task.CompletedTask; // The next test resets; the fixture drops the database.
     private async Task<Guid> Event(int capacity = 1)
     {
         await using var db = new EventPilotDbContext(options);
@@ -174,11 +164,22 @@ public sealed partial class SqlIntegrationTests : IAsyncLifetime
         var id = await Event();
         await using var db = new EventPilotDbContext(options);
         var before = await db.Events.AsNoTracking().SingleAsync(x => x.Id == id);
-        await Assert.ThrowsAsync<DbUpdateException>(() => Register(id, 9999)); // Invalid user ID.
+        // Rejected after the event lock: unknown (or soft-deleted) accounts cannot hold seats.
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => Register(id, 9999));
+        // Fails at the registration insert itself.
+        await Assert.ThrowsAsync<DbUpdateException>(() => Register(id, 2, Store(new FailRegistrationInsert())));
         var after = await db.Events.AsNoTracking().SingleAsync(x => x.Id == id);
         Assert.Equal(before.RowVersion, after.RowVersion);
         Assert.Empty(await db.Registrations.Where(x => x.EventId == id).ToListAsync());
         await Register(id, 2);
+    }
+    private sealed class FailRegistrationInsert : DbCommandInterceptor
+    {
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken ct = default) =>
+            command.CommandText.Contains("INSERT INTO [Registrations]")
+                ? throw new InvalidOperationException("Simulated write failure.")
+                : base.ReaderExecutingAsync(command, eventData, result, ct);
     }
     [Fact]
     public async Task Deleted_event_rejects_registration()

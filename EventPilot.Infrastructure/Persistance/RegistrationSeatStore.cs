@@ -54,6 +54,14 @@ public sealed class RegistrationSeatStore(IDbContextFactory<EventPilotDbContext>
         if (affected != 1)
             throw new DbUpdateConcurrencyException();
 
+        // Locking read, even under READ_COMMITTED_SNAPSHOT: an account deletion in progress holds this
+        // row, so the registration waits for it and then sees the account is gone.
+        var activeAccounts = await db.Database.SqlQuery<int>(
+            $"SELECT COUNT(*) AS [Value] FROM [AspNetUsers] WITH (READCOMMITTEDLOCK) WHERE [Id] = {userId} AND [IsDeleted] = 0")
+            .ToListAsync(ct);
+        if (activeAccounts.Single() != 1)
+            throw new UnauthorizedAccessException("Account is no longer available.");
+
         var existing = await db.Registrations.SingleOrDefaultAsync(
             x => x.EventId == eventId && x.UserId == userId, ct);
         var confirmedCount = await db.Registrations.CountAsync(

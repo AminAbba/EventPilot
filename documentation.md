@@ -92,6 +92,15 @@ Any future role-changing operation must preserve transactional membership change
 security-stamp rotation, and these ownership checks. There is currently no public
 demotion, admin assignment, or arbitrary role-management API.
 
+### Account deletion
+
+`DELETE /api/users/me` with body `{ "password": "..." }` soft-deletes the caller's account
+and revokes every session. Their confirmed seats in events that have not started are freed.
+If they organize events that have not ended, those events are cancelled with their
+registrations and disappear from discovery. Attendees still see them, cancelled, in their
+own history. Past attendance and ended events are kept as history. The email address can be
+used for a new signup afterwards. See the handbook's business rules for the full contract.
+
 ### Existing accounts and deployment
 
 Apply `AddUserAndOrganizerRoles` before serving the updated API. It:

@@ -1,5 +1,11 @@
+using System.Data;
 using System.Text;
 using EventPilot.Application.Abstractions;
+using EventPilot.Application.Users.Commands.DeleteAccount;
+using EventPilot.Domain.Entities;
+using EventPilot.Domain.Enums;
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 using EventPilot.Application.Abstractions.Auth;
 using EventPilot.Application.Abstractions.Email;
 using EventPilot.Application.Registrations.Common.Exceptions;
@@ -163,6 +169,91 @@ public sealed class IdentityService(
         EnsureSucceeded(await users.UpdateAsync(user));
         logger.LogInformation("Profile updated for user {UserId}", user.Id);
     }
+
+    public async Task<AccountDeletionResult> DeleteAccountAsync(int userId, string password, CancellationToken ct)
+    {
+        var user = await RequiredUser(userId, ct);
+        if (!(await signIn.CheckPasswordSignInAsync(user, password, lockoutOnFailure: true)).Succeeded)
+        {
+            logger.LogWarning("Account deletion rejected for user {UserId}: password check failed", user.Id);
+            throw new ValidationException("Password is incorrect, or the account is temporarily locked.");
+        }
+
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                var result = await SoftDeleteAsync(user.Id, ct);
+                logger.LogInformation(
+                    "Account soft-deleted for user {UserId}; {RegistrationCount} registrations and {EventCount} events cancelled",
+                    user.Id, result.RegistrationsCancelled, result.EventsCancelled);
+                return result;
+            }
+            catch (Exception ex) when (IsDeadlock(ex) && attempt < MaxDeletionAttempts)
+            {
+                db.ChangeTracker.Clear();
+                await Task.Delay(TimeSpan.FromMilliseconds(Random.Shared.Next(10, 35) * attempt), ct);
+            }
+        }
+    }
+
+    private const int MaxDeletionAttempts = 3;
+
+    // One transaction: mark the account deleted and revoke its sessions, free its seats in upcoming
+    // events, and cancel the events it organizes that have not ended (which removes them from public
+    // discovery and cancels their attendees). Past registrations and ended events stay as history.
+    private async Task<AccountDeletionResult> SoftDeleteAsync(int userId, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+
+        // The user row is written first. RegistrationSeatStore re-reads it with a locking read inside its
+        // own transaction, so a registration racing this deletion waits for the commit and is then rejected.
+        var marked = await db.Users.Where(x => x.Id == userId).ExecuteUpdateAsync(s => s
+            .SetProperty(x => x.IsDeleted, true)
+            .SetProperty(x => x.DeletedAt, now)
+            .SetProperty(x => x.SecurityStamp, Guid.NewGuid().ToString("N"))
+            .SetProperty(x => x.ConcurrencyStamp, Guid.NewGuid().ToString()), ct);
+        if (marked != 1)
+            throw new UnauthorizedAccessException("Account is no longer available.");
+
+        var organized = await db.Events
+            .Where(x => x.OrganizerUserId == userId && x.Status != EventStatus.Cancelled && x.EndAt > now)
+            .Select(x => x.Id).ToListAsync(ct);
+        var attending = await db.Registrations
+            .Where(x => x.UserId == userId && x.Status == RegistrationStatus.Confirmed
+                && !x.Event.IsDeleted && x.Event.StartAt > now)
+            .Select(x => x.EventId).ToListAsync(ct);
+
+        int registrationsCancelled = 0, eventsCancelled = 0;
+        // A stable order keeps concurrent account deletions from deadlocking each other.
+        foreach (var eventId in organized.Union(attending).Order())
+        {
+            var cancelEvent = organized.Contains(eventId);
+            // Like every seat change, take the event row lock first. The write also advances the
+            // rowversion, so versioned cache entries for this event stop being served.
+            var locked = cancelEvent
+                ? await db.Events.Where(x => x.Id == eventId)
+                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, EventStatus.Cancelled), ct)
+                : await db.Events.Where(x => x.Id == eventId)
+                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.Capacity, x => x.Capacity), ct);
+            if (locked != 1)
+                continue; // Deleted concurrently; deleting an event already cancels its registrations.
+
+            var cancelled = await db.Registrations
+                .Where(x => x.EventId == eventId && x.Status != RegistrationStatus.Cancelled
+                    && (cancelEvent || x.UserId == userId))
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, RegistrationStatus.Cancelled), ct);
+            if (cancelEvent) eventsCancelled++;
+            else registrationsCancelled += cancelled;
+        }
+
+        await transaction.CommitAsync(ct);
+        return new AccountDeletionResult(registrationsCancelled, eventsCancelled);
+    }
+
+    private static bool IsDeadlock(Exception ex) =>
+        ex is SqlException { Number: 1205 } || ex.InnerException is SqlException { Number: 1205 };
 
     private async Task<ApplicationUser> RequiredUser(int? id, CancellationToken ct)
     {
